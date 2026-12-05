@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/waveshare-175c-hal",
+    "crates/esp32s3-soc",
+    "crates/esp32s3-wasm-vm",
+    "crates/os-starter",
+    "crates/espemu",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "1:1 hardware-constrained emulator for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+png = "0.17"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "glow"] }
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl", "wgc"] }
+log = "0.4"
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime"] }
+wasmparser = "0.225"
+wasm-encoder = { version = "0.225", features = ["wasmparser"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.release-guest]
+inherits = "release"
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

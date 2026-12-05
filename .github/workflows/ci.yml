@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-test-and-60fps-gate:
+    name: Format, Clippy, Tests & 60 FPS Headless Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI system libraries (for eframe/winit)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust stable + wasm32 target + clippy + rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run hardware physics unit tests
+        run: cargo test --workspace
+
+      - name: Build starter OS WASM guest (release-guest)
+        run: cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
+
+      - name: Build espemu CLI & GUI (release)
+        run: cargo build --release -p espemu
+
+      - name: Run deterministic 60 FPS CI gate (80 MHz QSPI, 0 tears)
+        run: |
+          ./target/release/espemu run \
+            --wasm target/wasm32-unknown-unknown/release-guest/os_starter.wasm \
+            --frames 60 \
+            --scenario scenarios/boot_60fps.json \
+            --screenshot-dir out/screenshots \
+            --report out/perf_report_60fps.json \
+            --assert-min-fps 58.0 \
+            --assert-max-tears 0
+
+      - name: Verify stress scenarios detect f64/PSRAM/TE bottlenecks
+        run: |
+          ./target/release/espemu run \
+            --wasm target/wasm32-unknown-unknown/release-guest/os_starter.wasm \
+            --frames 75 \
+            --scenario scenarios/stress_all_scenes.json \
+            --screenshot-dir out/stress_screenshots \
+            --report out/perf_report_stress.json
+
+      - name: Upload simulation screenshots & JSON reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-60fps-artifacts
+          path: out/
+
+  windows-build-check:
+    name: Windows Release Build Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build WASM guest + Windows espemu binary
+        run: |
+          cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
+          cargo build --release -p espemu
+          .\target\release\espemu.exe run --wasm target\wasm32-unknown-unknown\release-guest\os_starter.wasm --frames 30 --assert-min-fps 58.0 --assert-max-tears 0

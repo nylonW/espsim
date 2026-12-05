@@ -1,0 +1,18 @@
+[package]
+name = "espemu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interactive 3D GUI emulator & headless AI-agent CLI for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
+
+[dependencies]
+waveshare-175c-hal = { path = "../waveshare-175c-hal" }
+esp32s3-soc = { path = "../esp32s3-soc" }
+esp32s3-wasm-vm = { path = "../esp32s3-wasm-vm" }
+os-starter = { path = "../os-starter", features = ["std"] }
+eframe.workspace = true
+wgpu.workspace = true
+log.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

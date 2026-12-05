@@ -1,0 +1,16 @@
+[package]
+name = "os-starter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable #![no_std] starter Rust OS for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+std = []
+
+[dependencies]
+waveshare-175c-hal = { path = "../waveshare-175c-hal" }

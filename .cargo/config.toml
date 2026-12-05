@@ -1,0 +1,8 @@
+# Enforce authentic ESP32-S3 Internal SRAM constraints on wasm32-unknown-unknown guests:
+# - 32 KB task stack (instead of wasm-ld's default 1 MB)
+# - 512 KB hard linear memory cap (matching real ESP32-S3R8 512 KB Internal SRAM!)
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "link-arg=-zstack-size=32768",
+    "-C", "link-arg=--max-memory=524288",
+]

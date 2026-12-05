@@ -1,0 +1,13 @@
+[package]
+name = "esp32s3-wasm-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic Xtensa LX7 cycle-metered WASM rewriter and wasmtime JIT runner"
+
+[dependencies]
+waveshare-175c-hal = { path = "../waveshare-175c-hal" }
+esp32s3-soc = { path = "../esp32s3-soc" }
+wasmtime.workspace = true
+wasmparser.workspace = true
+wasm-encoder.workspace = true

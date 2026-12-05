@@ -1,0 +1,37 @@
+{
+  "name": "stress_all_scenes",
+  "events": [
+    {
+      "frame": 12,
+      "action": { "type": "imu_pose", "pitch": 30.0, "roll": 25.0, "yaw": 0.0 }
+    },
+    {
+      "frame": 20,
+      "action": { "type": "screenshot", "name": "01_watch_60fps.png", "circular": true }
+    },
+    {
+      "frame": 22,
+      "action": { "type": "swipe", "x0": 390, "y0": 233, "x1": 70, "y1": 233, "duration_frames": 6 }
+    },
+    {
+      "frame": 36,
+      "action": { "type": "screenshot", "name": "02_stress_f64.png", "circular": true }
+    },
+    {
+      "frame": 38,
+      "action": { "type": "button_press", "button": "boot" }
+    },
+    {
+      "frame": 48,
+      "action": { "type": "screenshot", "name": "03_stress_psram_thrash.png", "circular": true }
+    },
+    {
+      "frame": 50,
+      "action": { "type": "button_press", "button": "boot" }
+    },
+    {
+      "frame": 65,
+      "action": { "type": "screenshot", "name": "04_stress_tearing_raw.png", "circular": false }
+    }
+  ]
+}

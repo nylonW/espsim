@@ -1,0 +1,68 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: espemu-windows-x86_64.zip
+            bin: target/release/espemu.exe
+          - os: ubuntu-latest
+            artifact: espemu-linux-x86_64.tar.gz
+            bin: target/release/espemu
+          - os: macos-latest
+            artifact: espemu-macos-aarch64.tar.gz
+            bin: target/release/espemu
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+
+      - name: Install Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build starter OS WASM guest & release espemu
+        run: |
+          cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
+          cargo build --release -p espemu
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/espemu.exe dist/
+          Copy-Item target/wasm32-unknown-unknown/release-guest/os_starter.wasm dist/
+          Copy-Item LICENSE, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.artifact }}
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp ${{ matrix.bin }} target/wasm32-unknown-unknown/release-guest/os_starter.wasm LICENSE README.md dist/
+          tar -czf ${{ matrix.artifact }} -C dist .
+
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact }}

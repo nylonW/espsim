@@ -1,0 +1,25 @@
+{
+  "name": "boot_60fps_and_3d_imu",
+  "events": [
+    {
+      "frame": 10,
+      "action": { "type": "imu_pose", "pitch": 28.0, "roll": -22.0, "yaw": 15.0 }
+    },
+    {
+      "frame": 25,
+      "action": { "type": "tap", "x": 233, "y": 233, "duration_frames": 3 }
+    },
+    {
+      "frame": 35,
+      "action": { "type": "screenshot", "name": "watch_60fps_imu.png", "circular": true }
+    },
+    {
+      "frame": 45,
+      "action": { "type": "imu_wrist_raise" }
+    },
+    {
+      "frame": 58,
+      "action": { "type": "screenshot", "name": "watch_60fps_wrist_raise.png", "circular": true }
+    }
+  ]
+}
