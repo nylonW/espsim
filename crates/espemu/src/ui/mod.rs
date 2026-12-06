@@ -5,6 +5,7 @@
 //! - [`watch_stage`]: dead-center circular 1.75C AMOLED watch hero
 //! - [`imu_3d`]: interactive QMI8658 3D orientation rig
 
+pub mod file_dialog;
 pub mod graphics;
 pub mod imu_3d;
 pub mod theme;

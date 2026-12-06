@@ -96,6 +96,11 @@ impl WatchSurfaceRenderer {
         }
     }
 
+    /// Forces a fresh texture upload on the next draw (used when switching devices or reloading).
+    pub fn invalidate_texture(&mut self) {
+        self.last_uploaded_frame = u64::MAX;
+    }
+
     /// Explicitly uploads the CO5300 framebuffer texture if dirty (frame index, mask, or tear setting changed).
     pub fn sync_texture(
         &mut self,

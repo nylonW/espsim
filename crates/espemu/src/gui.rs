@@ -1,23 +1,28 @@
-//! Full-bleed minimalist desktop GUI for the Waveshare ESP32-S3-Touch-AMOLED-1.75C emulator.
+//! Full-bleed minimalist multi-device desktop GUI for the Waveshare ESP32-S3-Touch-AMOLED-1.75C emulator.
 //!
-//! Layout (matches the wireframe):
-//! - Full-bleed animated ambient mesh-gradient canvas (no sidebars, no top bar)
+//! Layout:
+//! - Full-bleed animated ambient mesh-gradient canvas
+//! - Left floating glass Devices sidebar (add, rename, power on/off, duplicate, delete, load .wasm, right-click context menu)
 //! - Dead-center circular 1.75C AMOLED watch hero with a tiny scene pill above it
 //! - Top-right floating glass inspector card (collapsible to a compact KPI pill)
 //! - Bottom-center floating glass icon dock with quick actions
+//! - Drag & Drop `.wasm` anywhere onto the window + optional Auto-Reload on rebuild
 //! - True 1:1 wall-clock pacing so CPU/QSPI/PSRAM overload visibly stutters like real hardware
 
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Id, LayerId, Margin, Order, Pos2,
     Rect, Sense, Stroke, StrokeKind, Vec2,
 };
+use esp32s3_soc::SocConfig;
 use waveshare_175c_hal::hw::{FRAME_PERIOD_US, INTERNAL_SRAM_BYTES, PSRAM_BYTES};
 use waveshare_175c_hal::types::{BleState, WifiState};
 use waveshare_175c_hal::BoardHal;
 
 use crate::runner::EmulatorRunner;
+use crate::ui::file_dialog;
 use crate::ui::graphics::{self, Icon};
 use crate::ui::imu_3d::draw_imu_3d_rig;
 use crate::ui::theme;
@@ -25,6 +30,7 @@ use crate::ui::watch_stage::WatchSurfaceRenderer;
 
 // ── Layout metrics ──
 const EDGE_MARGIN: f32 = 20.0;
+const SIDEBAR_WIDTH: f32 = 236.0;
 const CARD_WIDTH: f32 = 310.0;
 const CARD_PAD: f32 = 16.0;
 const CARD_MAX_H: f32 = 520.0;
@@ -92,6 +98,10 @@ fn fps_color(fps: f64) -> Color32 {
     }
 }
 
+fn file_mtime(path: Option<&Path>) -> Option<SystemTime> {
+    path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     Perf,
@@ -113,59 +123,44 @@ impl InspectorTab {
     }
 }
 
-pub struct EmulatorApp {
+/// An independent emulated Waveshare ESP32-S3-Touch-AMOLED-1.75C instance.
+struct DeviceInstance {
+    id: u64,
+    name: String,
     runner: EmulatorRunner,
-    watch: WatchSurfaceRenderer,
-    started_at: Instant,
-
-    // Playback & pacing
+    powered_on: bool,
     paused: bool,
     realtime_pacing: bool,
+    auto_reload: bool,
+    last_file_mtime: Option<SystemTime>,
+    last_mtime_check: Instant,
     last_wall_tick: Instant,
     virtual_budget_us: f64,
-
-    // UI state
-    inspector_expanded: bool,
-    active_tab: InspectorTab,
-    circular_mask: bool,
-    show_tear_overlay: bool,
-    ble_input_text: String,
-    toast_text: String,
-    toast_at: Option<Instant>,
-
-    // Cached telemetry
     frame_samples: Vec<f32>,
     bottlenecks: Vec<String>,
     bottlenecks_at: Option<Instant>,
 }
 
-impl EmulatorApp {
-    pub fn new(mut runner: EmulatorRunner) -> Self {
+impl DeviceInstance {
+    fn new(id: u64, name: String, mut runner: EmulatorRunner) -> Self {
         let _ = runner.step_frame();
+        let mtime = file_mtime(runner.wasm_path());
         Self {
+            id,
+            name,
             runner,
-            watch: WatchSurfaceRenderer::new(),
-            started_at: Instant::now(),
+            powered_on: true,
             paused: false,
             realtime_pacing: true,
+            auto_reload: true,
+            last_file_mtime: mtime,
+            last_mtime_check: Instant::now(),
             last_wall_tick: Instant::now(),
             virtual_budget_us: 0.0,
-            inspector_expanded: true,
-            active_tab: InspectorTab::Perf,
-            circular_mask: true,
-            show_tear_overlay: true,
-            ble_input_text: "Hello from iPhone".to_string(),
-            toast_text: String::new(),
-            toast_at: None,
             frame_samples: Vec::with_capacity(SAMPLE_WINDOW),
             bottlenecks: Vec::new(),
             bottlenecks_at: None,
         }
-    }
-
-    fn toast(&mut self, text: impl Into<String>) {
-        self.toast_text = text.into();
-        self.toast_at = Some(Instant::now());
     }
 
     fn wake_frame_budget(&mut self) {
@@ -174,7 +169,8 @@ impl EmulatorApp {
         }
     }
 
-    fn step_realtime(&mut self) {
+    /// Advance this device in 1:1 wall-clock lockstep (returns optional error toast).
+    fn step_realtime(&mut self, is_active: bool) -> Option<String> {
         let now = Instant::now();
         let wall_dt_us = now
             .duration_since(self.last_wall_tick)
@@ -183,21 +179,23 @@ impl EmulatorApp {
             * 1_000_000.0;
         self.last_wall_tick = now;
 
-        if self.paused {
-            return;
+        if !self.powered_on || self.paused {
+            return None;
         }
 
         if !self.realtime_pacing {
             if let Err(e) = self.runner.step_frame() {
-                self.toast(format!("Error: {e}"));
                 self.paused = true;
+                return Some(format!("{}: {e}", self.name));
             }
-            return;
+            return None;
         }
 
         self.virtual_budget_us = (self.virtual_budget_us + wall_dt_us).min(80_000.0);
+        // Active device can step up to 3 catch-up frames; background devices step at most 1 per paint
+        let max_steps = if is_active { 3 } else { 1 };
         let mut steps = 0;
-        while self.virtual_budget_us > 0.0 && steps < 3 {
+        while self.virtual_budget_us > 0.0 && steps < max_steps {
             match self.runner.step_frame() {
                 Ok(m) => {
                     self.virtual_budget_us -= m.frame_time_ms * 1000.0;
@@ -207,12 +205,35 @@ impl EmulatorApp {
                     steps += 1;
                 }
                 Err(e) => {
-                    self.toast(format!("Error: {e}"));
                     self.paused = true;
-                    break;
+                    return Some(format!("{}: {e}", self.name));
                 }
             }
         }
+        None
+    }
+
+    fn check_auto_reload(&mut self) -> Option<Result<String, String>> {
+        if !self.auto_reload || !self.powered_on {
+            return None;
+        }
+        if self.last_mtime_check.elapsed().as_secs_f32() < 0.6 {
+            return None;
+        }
+        self.last_mtime_check = Instant::now();
+        let path = self.runner.wasm_path()?;
+        let cur_mtime = file_mtime(Some(path))?;
+        if self.last_file_mtime.is_some_and(|prev| cur_mtime > prev) {
+            self.last_file_mtime = Some(cur_mtime);
+            match self.runner.reload() {
+                Ok(()) => {
+                    let _ = self.runner.step_frame();
+                    return Some(Ok(format!("Hot-reloaded {}", self.name)));
+                }
+                Err(e) => return Some(Err(format!("Hot-reload failed: {e}"))),
+            }
+        }
+        None
     }
 
     fn refresh_telemetry(&mut self) {
@@ -222,7 +243,6 @@ impl EmulatorApp {
         self.frame_samples
             .extend(hist.iter().skip(skip).map(|m| m.frame_time_ms as f32));
 
-        // The perf report clones the history, so refresh bottleneck callouts at 2 Hz only.
         let stale = self
             .bottlenecks_at
             .map(|t| t.elapsed().as_secs_f32() > 0.5)
@@ -238,6 +258,9 @@ impl EmulatorApp {
     }
 
     fn rolling_fps_and_ms(&self) -> (f64, f64) {
+        if !self.powered_on {
+            return (0.0, 0.0);
+        }
         let hist = &self.runner.board().history;
         let n = hist.len().min(30);
         if n == 0 {
@@ -263,29 +286,312 @@ impl EmulatorApp {
             .unwrap_or(0)
     }
 
+    fn status_color(&self) -> Color32 {
+        if !self.powered_on {
+            TXT_3
+        } else if self.paused {
+            AMBER
+        } else {
+            let (fps, _) = self.rolling_fps_and_ms();
+            fps_color(fps)
+        }
+    }
+
+    fn load_wasm(&mut self, path: &Path) -> Result<(), String> {
+        let cfg = self.runner.board().config.clone();
+        let qspi = self.runner.board().display.qspi_clock_mhz;
+        let mut next_cfg = cfg;
+        next_cfg.qspi_clock_mhz = qspi;
+        let new_runner = EmulatorRunner::new_wasm(path, next_cfg)?;
+        self.runner = new_runner;
+        self.powered_on = true;
+        self.paused = false;
+        self.last_file_mtime = file_mtime(Some(path));
+        self.last_wall_tick = Instant::now();
+        self.virtual_budget_us = 0.0;
+        self.frame_samples.clear();
+        self.bottlenecks.clear();
+        self.bottlenecks_at = None;
+        let _ = self.runner.step_frame();
+        Ok(())
+    }
+}
+
+/// Deferred sidebar actions triggered inside the right-click context menu or row buttons.
+enum SidebarAction {
+    Select(usize),
+    AddNew,
+    TogglePower(usize),
+    TogglePause(usize),
+    LoadWasm(usize),
+    Reload(usize),
+    ToggleAutoReload(usize),
+    StartRename(usize),
+    Duplicate(usize),
+    Delete(usize),
+}
+
+pub struct EmulatorApp {
+    devices: Vec<DeviceInstance>,
+    active_idx: usize,
+    next_device_id: u64,
+    watch: WatchSurfaceRenderer,
+    started_at: Instant,
+
+    // Sidebar & rename UI state
+    sidebar_expanded: bool,
+    renaming_id: Option<u64>,
+    rename_buf: String,
+    rename_needs_focus: bool,
+
+    // Right inspector & display UI state
+    inspector_expanded: bool,
+    active_tab: InspectorTab,
+    circular_mask: bool,
+    show_tear_overlay: bool,
+    ble_input_text: String,
+    toast_text: String,
+    toast_at: Option<Instant>,
+}
+
+impl EmulatorApp {
+    pub fn new(runner: EmulatorRunner) -> Self {
+        let initial_name = match runner.wasm_path() {
+            Some(p) => p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Watch 1".to_string()),
+            None => "Watch 1".to_string(),
+        };
+        let first = DeviceInstance::new(1, initial_name, runner);
+        Self {
+            devices: vec![first],
+            active_idx: 0,
+            next_device_id: 2,
+            watch: WatchSurfaceRenderer::new(),
+            started_at: Instant::now(),
+            sidebar_expanded: true,
+            renaming_id: None,
+            rename_buf: String::new(),
+            rename_needs_focus: false,
+            inspector_expanded: true,
+            active_tab: InspectorTab::Perf,
+            circular_mask: true,
+            show_tear_overlay: true,
+            ble_input_text: "Hello from iPhone".to_string(),
+            toast_text: String::new(),
+            toast_at: None,
+        }
+    }
+
+    fn active(&self) -> &DeviceInstance {
+        &self.devices[self.active_idx]
+    }
+
+    fn active_mut(&mut self) -> &mut DeviceInstance {
+        &mut self.devices[self.active_idx]
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toast_text = text.into();
+        self.toast_at = Some(Instant::now());
+    }
+
+    fn select_device(&mut self, idx: usize) {
+        if idx < self.devices.len() && idx != self.active_idx {
+            self.active_idx = idx;
+            self.watch.invalidate_texture();
+            self.active_mut().refresh_telemetry();
+        }
+    }
+
+    fn spawn_device_from_template(
+        &mut self,
+        template_idx: Option<usize>,
+        custom_name: Option<String>,
+    ) {
+        let id = self.next_device_id;
+        self.next_device_id += 1;
+
+        let (wasm_path, cfg) = if let Some(idx) = template_idx.and_then(|i| self.devices.get(i)) {
+            let mut c = idx.runner.board().config.clone();
+            c.qspi_clock_mhz = idx.runner.board().display.qspi_clock_mhz;
+            (idx.runner.wasm_path().map(Path::to_path_buf), c)
+        } else {
+            let c = SocConfig::default();
+            let p = self.active().runner.wasm_path().map(Path::to_path_buf);
+            (p, c)
+        };
+
+        let runner = match wasm_path {
+            Some(ref p) => match EmulatorRunner::new_wasm(p, cfg.clone()) {
+                Ok(r) => r,
+                Err(_) => EmulatorRunner::new_native(cfg),
+            },
+            None => EmulatorRunner::new_native(cfg),
+        };
+
+        let name = custom_name.unwrap_or_else(|| format!("Watch {id}"));
+        let dev = DeviceInstance::new(id, name.clone(), runner);
+        self.devices.push(dev);
+        self.active_idx = self.devices.len() - 1;
+        self.watch.invalidate_texture();
+        self.toast(format!("Added {name}"));
+    }
+
+    fn load_wasm_into(&mut self, idx: usize, path: PathBuf) {
+        if let Some(dev) = self.devices.get_mut(idx) {
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string());
+            match dev.load_wasm(&path) {
+                Ok(()) => {
+                    let dev_name = dev.name.clone();
+                    if idx == self.active_idx {
+                        self.watch.invalidate_texture();
+                    }
+                    self.toast(format!("Loaded {fname} -> {dev_name}"));
+                }
+                Err(e) => self.toast(format!("Load failed: {e}")),
+            }
+        }
+    }
+
+    fn pick_and_load_wasm(&mut self, idx: usize) {
+        if let Some(path) = file_dialog::pick_wasm_file() {
+            self.load_wasm_into(idx, path);
+        }
+    }
+
+    fn apply_sidebar_action(&mut self, action: SidebarAction) {
+        match action {
+            SidebarAction::Select(idx) => self.select_device(idx),
+            SidebarAction::AddNew => self.spawn_device_from_template(None, None),
+            SidebarAction::TogglePower(idx) => {
+                if let Some(dev) = self.devices.get_mut(idx) {
+                    dev.powered_on = !dev.powered_on;
+                    dev.last_wall_tick = Instant::now();
+                    if dev.powered_on {
+                        dev.wake_frame_budget();
+                    }
+                    let msg = format!(
+                        "{}: {}",
+                        dev.name,
+                        if dev.powered_on {
+                            "powered on"
+                        } else {
+                            "powered off"
+                        }
+                    );
+                    if idx == self.active_idx {
+                        self.watch.invalidate_texture();
+                    }
+                    self.toast(msg);
+                }
+            }
+            SidebarAction::TogglePause(idx) => {
+                if let Some(dev) = self.devices.get_mut(idx) {
+                    dev.paused = !dev.paused;
+                    dev.last_wall_tick = Instant::now();
+                    let msg = format!(
+                        "{}: {}",
+                        dev.name,
+                        if dev.paused { "paused" } else { "running" }
+                    );
+                    self.toast(msg);
+                }
+            }
+            SidebarAction::LoadWasm(idx) => self.pick_and_load_wasm(idx),
+            SidebarAction::Reload(idx) => {
+                if let Some(dev) = self.devices.get_mut(idx) {
+                    match dev.runner.reload() {
+                        Ok(()) => {
+                            let _ = dev.runner.step_frame();
+                            dev.last_file_mtime = file_mtime(dev.runner.wasm_path());
+                            let name = dev.name.clone();
+                            if idx == self.active_idx {
+                                self.watch.invalidate_texture();
+                            }
+                            self.toast(format!("Reloaded {name}"));
+                        }
+                        Err(e) => self.toast(format!("Reload failed: {e}")),
+                    }
+                }
+            }
+            SidebarAction::ToggleAutoReload(idx) => {
+                if let Some(dev) = self.devices.get_mut(idx) {
+                    dev.auto_reload = !dev.auto_reload;
+                    let msg = format!(
+                        "{}: auto-reload {}",
+                        dev.name,
+                        if dev.auto_reload { "on" } else { "off" }
+                    );
+                    self.toast(msg);
+                }
+            }
+            SidebarAction::StartRename(idx) => {
+                if let Some(dev) = self.devices.get(idx) {
+                    self.renaming_id = Some(dev.id);
+                    self.rename_buf = dev.name.clone();
+                    self.rename_needs_focus = true;
+                }
+            }
+            SidebarAction::Duplicate(idx) => {
+                let copy_name = self.devices.get(idx).map(|d| format!("{} copy", d.name));
+                self.spawn_device_from_template(Some(idx), copy_name);
+            }
+            SidebarAction::Delete(idx) => {
+                if self.devices.len() > 1 && idx < self.devices.len() {
+                    let removed = self.devices.remove(idx);
+                    if self.renaming_id == Some(removed.id) {
+                        self.renaming_id = None;
+                    }
+                    if self.active_idx >= self.devices.len() {
+                        self.active_idx = self.devices.len() - 1;
+                    } else if idx < self.active_idx {
+                        self.active_idx -= 1;
+                    }
+                    self.watch.invalidate_texture();
+                    self.toast(format!("Removed {}", removed.name));
+                }
+            }
+        }
+    }
+
     // ── Actions shared by the dock, the inspector and keyboard shortcuts ──
 
     fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        self.last_wall_tick = Instant::now();
+        let dev = self.active_mut();
+        dev.paused = !dev.paused;
+        dev.last_wall_tick = Instant::now();
     }
 
     fn step_single(&mut self) {
-        self.paused = true;
-        if let Err(e) = self.runner.step_frame() {
+        let dev = self.active_mut();
+        if !dev.powered_on {
+            return;
+        }
+        dev.paused = true;
+        if let Err(e) = dev.runner.step_frame() {
             self.toast(format!("Error: {e}"));
         }
     }
 
     fn next_scene(&mut self) {
-        self.runner.board_mut().buttons.boot_just_pressed = true;
-        self.wake_frame_budget();
+        let dev = self.active_mut();
+        if !dev.powered_on {
+            return;
+        }
+        dev.runner.board_mut().buttons.boot_just_pressed = true;
+        dev.wake_frame_budget();
     }
 
     fn set_wifi(&mut self, on: bool) {
-        self.runner.board_mut().wifi_set_enabled(on);
+        let dev = self.active_mut();
+        dev.runner.board_mut().wifi_set_enabled(on);
         if on {
-            self.runner
+            dev.runner
                 .board_mut()
                 .wifi_connect("ESP32_Lab_2.4G", "demo");
         }
@@ -297,9 +603,10 @@ impl EmulatorApp {
     }
 
     fn set_ble(&mut self, on: bool) {
-        self.runner.board_mut().ble_set_enabled(on);
+        let dev = self.active_mut();
+        dev.runner.board_mut().ble_set_enabled(on);
         if on {
-            self.runner
+            dev.runner
                 .board_mut()
                 .ble_set_advertising(true, "Waveshare-1.75C");
         }
@@ -311,29 +618,32 @@ impl EmulatorApp {
     }
 
     fn set_qspi(&mut self, mhz: u32) {
-        self.runner.board_mut().display.qspi_clock_mhz = mhz;
+        self.active_mut().runner.board_mut().display.qspi_clock_mhz = mhz;
         self.toast(format!("CO5300 QSPI @ {mhz} MHz"));
     }
 
     fn reload_os(&mut self) {
-        match self.runner.reload() {
-            Ok(()) => {
-                let _ = self.runner.step_frame();
-                self.toast("Reloaded OS");
-            }
-            Err(e) => self.toast(format!("Reload failed: {e}")),
-        }
+        let idx = self.active_idx;
+        self.apply_sidebar_action(SidebarAction::Reload(idx));
     }
 
     fn snapshot(&mut self) {
-        let path = std::path::PathBuf::from(format!(
-            "out/snapshot_f{}.png",
-            self.runner.board().frame_index
+        let dev = self.active();
+        let safe_name: String = dev
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let path = PathBuf::from(format!(
+            "out/snapshot_{}_d{}_f{}.png",
+            safe_name,
+            dev.id,
+            dev.runner.board().frame_index
         ));
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let res = self
+        let res = dev
             .runner
             .board()
             .display
@@ -344,12 +654,39 @@ impl EmulatorApp {
         }
     }
 
-    // ── Canvas: background, watermark, watch hero, scene pill, toast ──
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+            {
+                let idx = self.active_idx;
+                self.load_wasm_into(idx, path);
+                break;
+            } else {
+                self.toast("Drop a compiled .wasm guest OS file");
+            }
+        }
+    }
+
+    // ── Canvas: background, watch hero, scene pill, toast, drag-drop overlay ──
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui, fps: f64) {
         let full = ui.max_rect();
         let ctx = ui.ctx().clone();
-        let health = (fps / 60.0).clamp(0.0, 1.0) as f32;
+        let powered = self.active().powered_on;
+        let health = if powered {
+            (fps / 60.0).clamp(0.0, 1.0) as f32
+        } else {
+            0.5
+        };
         graphics::draw_ambient_mesh_bg(
             ui.painter(),
             full,
@@ -357,38 +694,43 @@ impl EmulatorApp {
             health,
         );
 
-        // Top-left minimal watermark + live status dot
-        {
-            let painter = ui.painter();
-            let dot = Pos2::new(full.left() + 28.0, full.top() + 30.0);
-            let col = fps_color(fps);
-            painter.circle_filled(dot, 7.0, with_alpha(col, 34));
-            painter.circle_filled(dot, 3.5, col);
-            painter.text(
-                Pos2::new(dot.x + 12.0, dot.y),
-                Align2::LEFT_CENTER,
-                "ESP32-S3 · 1.75C",
-                font_medium(12.5),
-                TXT_2,
-            );
-        }
-
-        // Dead-center watch, sized to keep generous breathing room around the floating chrome
-        let expanded_t = ctx.animate_bool_with_time(
+        // Compute centered hero watch diameter with symmetric breathing room around both floating cards
+        let left_t = ctx.animate_bool_with_time(
+            Id::new("sidebar_expanded_anim"),
+            self.sidebar_expanded,
+            0.25,
+        );
+        let right_t = ctx.animate_bool_with_time(
             Id::new("inspector_expanded_anim"),
             self.inspector_expanded,
             0.25,
         );
-        let side_reserve = egui::lerp(130.0..=CARD_WIDTH + EDGE_MARGIN * 2.0, expanded_t);
-        let vert_room = full.height() - 2.0 * 104.0;
-        let horiz_room = full.width() - 2.0 * side_reserve;
-        let diameter = (vert_room.min(horiz_room) / 1.18).clamp(240.0, 430.0);
-        let center = full.center();
+        let left_reserve = egui::lerp(110.0..=SIDEBAR_WIDTH + EDGE_MARGIN * 1.5, left_t);
+        let right_reserve = egui::lerp(130.0..=CARD_WIDTH + EDGE_MARGIN * 1.5, right_t);
+        let max_side = left_reserve.max(right_reserve);
 
-        // Tiny scene pill tucked above the watch
-        let label = self.runner.board().debug_label.clone();
-        if !label.is_empty() {
-            let galley = ui.painter().layout_no_wrap(label, font_medium(11.5), TXT_2);
+        let vert_room = full.height() - 2.0 * 104.0;
+        let horiz_room = full.width() - 2.0 * max_side;
+        let diameter = (vert_room.min(horiz_room) / 1.18).clamp(220.0, 424.0);
+        // Shift center gently into available horizontal corridor between left & right cards
+        let center_x =
+            full.left() + left_reserve + (full.width() - left_reserve - right_reserve) * 0.5;
+        let center = Pos2::new(center_x, full.center().y);
+
+        // Tiny pill above the watch showing active device name + OS scene
+        let dev_name = self.active().name.clone();
+        let scene_label = self.active().runner.board().debug_label.clone();
+        let pill_text = if !powered {
+            format!("{dev_name} · Powered Off")
+        } else if scene_label.is_empty() {
+            dev_name
+        } else {
+            format!("{dev_name} · {scene_label}")
+        };
+        {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(pill_text, font_medium(11.5), TXT_2);
             let size = galley.size() + Vec2::new(24.0, 10.0);
             let pill_center =
                 Pos2::new(center.x, center.y - diameter * 0.5 - diameter * 0.08 - 30.0);
@@ -398,11 +740,54 @@ impl EmulatorApp {
                 .galley(rect.center() - galley.size() * 0.5, galley, TXT_2);
         }
 
-        let interaction =
-            self.watch
-                .draw_watch_hero(ui, &mut self.runner, center, diameter, self.circular_mask);
+        let circular = self.circular_mask;
+        let active_idx = self.active_idx;
+        let interaction = self.watch.draw_watch_hero(
+            ui,
+            &mut self.devices[active_idx].runner,
+            center,
+            diameter,
+            circular,
+        );
         if interaction.woke || interaction.boot_clicked || interaction.pwr_clicked {
-            self.wake_frame_budget();
+            if !powered && interaction.pwr_clicked {
+                self.apply_sidebar_action(SidebarAction::TogglePower(active_idx));
+            } else {
+                self.devices[active_idx].wake_frame_budget();
+            }
+        }
+
+        // Sleek obsidian powered-off overlay over the circular screen when device is turned off
+        if !powered {
+            let screen_r = diameter * 0.5;
+            ui.painter()
+                .circle_filled(center, screen_r + 1.0, Color32::from_rgb(6, 7, 10));
+            ui.painter().circle_stroke(
+                center,
+                screen_r,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
+            );
+            graphics::draw_icon(
+                ui.painter(),
+                center - Vec2::new(0.0, 14.0),
+                26.0,
+                Icon::Power,
+                TXT_3,
+            );
+            ui.painter().text(
+                center + Vec2::new(0.0, 18.0),
+                Align2::CENTER_CENTER,
+                "Powered Off",
+                font_medium(13.0),
+                TXT_2,
+            );
+            ui.painter().text(
+                center + Vec2::new(0.0, 36.0),
+                Align2::CENTER_CENTER,
+                "Click PWR or right-click in Devices to boot",
+                font_regular(11.0),
+                TXT_3,
+            );
         }
 
         // Transient toast above the dock
@@ -420,7 +805,7 @@ impl EmulatorApp {
                 let size = galley.size() + Vec2::new(28.0, 14.0);
                 let y = full.bottom() - DOCK_BOTTOM - DOCK_RADIUS * 2.0 - 18.0 - size.y * 0.5
                     + (1.0 - fade) * 6.0;
-                let rect = Rect::from_center_size(Pos2::new(center.x, y), size);
+                let rect = Rect::from_center_size(Pos2::new(full.center().x, y), size);
                 graphics::draw_glass_surface(
                     ui.painter(),
                     rect,
@@ -432,6 +817,407 @@ impl EmulatorApp {
             } else {
                 self.toast_at = None;
             }
+        }
+
+        // Gorgeous drag-and-drop overlay when dragging a `.wasm` file over the window
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering_files {
+            let overlay = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("wasm_drop_ov")));
+            overlay.rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(6, 8, 14, 185));
+            let drop_box = Rect::from_center_size(full.center(), Vec2::new(340.0, 132.0));
+            graphics::draw_glass_surface(&overlay, drop_box, 22.0, 220);
+            overlay.rect_stroke(
+                drop_box.shrink(2.0),
+                CornerRadius::same(20),
+                Stroke::new(1.5_f32, with_alpha(BLUE, 190)),
+                StrokeKind::Inside,
+            );
+            graphics::draw_icon(
+                &overlay,
+                drop_box.center() - Vec2::new(0.0, 20.0),
+                26.0,
+                Icon::FolderOpen,
+                CYAN,
+            );
+            overlay.text(
+                drop_box.center() + Vec2::new(0.0, 14.0),
+                Align2::CENTER_CENTER,
+                format!("Drop .wasm into \"{}\"", self.active().name),
+                font_semibold(14.0),
+                TXT_1,
+            );
+            overlay.text(
+                drop_box.center() + Vec2::new(0.0, 34.0),
+                Align2::CENTER_CENTER,
+                "Instant flash & boot on ESP32-S3 VM",
+                font_regular(11.5),
+                TXT_2,
+            );
+        }
+    }
+
+    // ── Left floating glass Devices sidebar (multi-instance manager + context menu) ──
+
+    fn draw_devices_sidebar(&mut self, ctx: &egui::Context) {
+        let running_count = self.devices.iter().filter(|d| d.powered_on).count();
+        let total_count = self.devices.len();
+
+        if !self.sidebar_expanded {
+            let area = egui::Area::new(Id::new("devices_collapsed_pill"))
+                .anchor(Align2::LEFT_TOP, Vec2::new(EDGE_MARGIN, EDGE_MARGIN))
+                .order(Order::Foreground);
+            let res = area.show(ctx, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (ico, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            graphics::draw_icon(
+                                ui.painter(),
+                                ico.center(),
+                                15.0,
+                                Icon::Layers,
+                                BLUE,
+                            );
+                            ui.label(rich(
+                                format!("Devices · {running_count}/{total_count}"),
+                                font_medium(12.5),
+                                TXT_1,
+                            ));
+                            let (chev, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            graphics::draw_icon(
+                                ui.painter(),
+                                chev.center(),
+                                12.0,
+                                Icon::ChevronDown,
+                                TXT_2,
+                            );
+                        });
+                    });
+                ui.interact(ui.min_rect(), Id::new("devices_pill_click"), Sense::click())
+            });
+            let rect = res.response.rect;
+            let hover_t = ctx.animate_bool_with_time(
+                Id::new("devices_pill_hover"),
+                res.inner.hovered(),
+                0.14,
+            );
+            paint_glass_behind(
+                ctx,
+                "devices_pill_glass",
+                rect,
+                rect.height() * 0.5,
+                185 + (35.0 * hover_t) as u8,
+            );
+            if res
+                .inner
+                .on_hover_text("Show devices sidebar")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.sidebar_expanded = true;
+            }
+            return;
+        }
+
+        let mut pending: Option<SidebarAction> = None;
+        let screen = ctx.screen_rect();
+        let max_h = (screen.height() - EDGE_MARGIN - 110.0).clamp(240.0, 520.0);
+
+        let area = egui::Area::new(Id::new("devices_sidebar"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(EDGE_MARGIN, EDGE_MARGIN))
+            .order(Order::Foreground);
+
+        let res = area.show(ctx, |ui| {
+            egui::Frame::NONE
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    let inner_w = SIDEBAR_WIDTH - 28.0;
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+                    // Sidebar header: ESP32-S3 Devices + Add (+) + Collapse
+                    ui.horizontal(|ui| {
+                        ui.label(rich("DEVICES", font_semibold(11.0), TXT_2));
+                        badge(ui, &format!("{running_count}/{total_count}"), BLUE);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, "collapse_devices", Icon::ChevronUp, 24.0, TXT_2)
+                                .on_hover_text("Collapse sidebar")
+                                .clicked()
+                            {
+                                self.sidebar_expanded = false;
+                            }
+                            if icon_button(ui, "add_device_btn", Icon::Plus, 24.0, BLUE)
+                                .on_hover_text("Add new ESP32-S3 watch instance")
+                                .clicked()
+                            {
+                                pending = Some(SidebarAction::AddNew);
+                            }
+                        });
+                    });
+
+                    ui.add_space(2.0);
+
+                    // Scrollable device rows with right-click context menu!
+                    let scroll_max = (max_h - 112.0).max(110.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("devices_list_scroll")
+                        .max_height(scroll_max)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+
+                            let device_count = self.devices.len();
+                            for idx in 0..device_count {
+                                let dev_id = self.devices[idx].id;
+                                let is_selected = idx == self.active_idx;
+                                let is_renaming = self.renaming_id == Some(dev_id);
+
+                                if is_renaming {
+                                    // Clean inline rename editor
+                                    let edit_id = Id::new(("rename_device", dev_id));
+                                    let te = egui::TextEdit::singleline(&mut self.rename_buf)
+                                        .id(edit_id)
+                                        .desired_width(inner_w - 8.0)
+                                        .font(font_medium(12.5));
+                                    let resp = ui.add(te);
+                                    if self.rename_needs_focus {
+                                        resp.request_focus();
+                                        self.rename_needs_focus = false;
+                                    }
+                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    if enter || resp.lost_focus() {
+                                        let trimmed = self.rename_buf.trim();
+                                        if !trimmed.is_empty() {
+                                            self.devices[idx].name = trimmed.to_string();
+                                        }
+                                        self.renaming_id = None;
+                                    } else if esc {
+                                        self.renaming_id = None;
+                                    }
+                                    continue;
+                                }
+
+                                let name = self.devices[idx].name.clone();
+                                let powered = self.devices[idx].powered_on;
+                                let paused = self.devices[idx].paused;
+                                let auto_rel = self.devices[idx].auto_reload;
+                                let status_col = self.devices[idx].status_color();
+                                let (dfps, _) = self.devices[idx].rolling_fps_and_ms();
+                                let fw = self.devices[idx].runner.display_firmware_name();
+                                let mhz = self.devices[idx].runner.board().display.qspi_clock_mhz;
+                                let sub = if !powered {
+                                    format!("Off · {mhz} MHz")
+                                } else if paused {
+                                    format!("Paused · {fw}")
+                                } else {
+                                    format!("{dfps:.0} fps · {fw}")
+                                };
+
+                                let row_h = 46.0_f32;
+                                let (rect, resp) = ui
+                                    .allocate_exact_size(Vec2::new(inner_w, row_h), Sense::click());
+                                let hover_t = ui.ctx().animate_bool_with_time(
+                                    Id::new(("dev_row_hover", dev_id)),
+                                    resp.hovered(),
+                                    0.12,
+                                );
+
+                                // Quick inline power toggle hitbox on right side of row
+                                let pwr_rect = Rect::from_center_size(
+                                    Pos2::new(rect.right() - 18.0, rect.center().y),
+                                    Vec2::splat(24.0),
+                                );
+                                let pwr_resp = ui.interact(
+                                    pwr_rect,
+                                    Id::new(("dev_row_pwr", dev_id)),
+                                    Sense::click(),
+                                );
+
+                                let painter = ui.painter();
+                                let bg = if is_selected {
+                                    with_alpha(BLUE, 34)
+                                } else if hover_t > 0.001 {
+                                    Color32::from_white_alpha((14.0 * hover_t) as u8)
+                                } else {
+                                    Color32::from_white_alpha(6)
+                                };
+                                painter.rect_filled(rect, CornerRadius::same(12), bg);
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(12),
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if is_selected {
+                                            with_alpha(BLUE, 130)
+                                        } else {
+                                            HAIRLINE
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+
+                                // Live status indicator dot
+                                let dot = Pos2::new(rect.left() + 14.0, rect.center().y);
+                                if powered {
+                                    painter.circle_filled(dot, 6.0, with_alpha(status_col, 38));
+                                }
+                                painter.circle_filled(dot, 3.4, status_col);
+
+                                // Device title & clipped firmware/FPS subtitle
+                                let text_left = rect.left() + 28.0;
+                                painter.text(
+                                    Pos2::new(text_left, rect.center().y - 7.5),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(&name, 17),
+                                    font_medium(12.5),
+                                    if powered { TXT_1 } else { TXT_2 },
+                                );
+                                painter.text(
+                                    Pos2::new(text_left, rect.center().y + 8.5),
+                                    Align2::LEFT_CENTER,
+                                    truncate_chars(&sub, 22),
+                                    font_regular(10.5),
+                                    TXT_3,
+                                );
+
+                                // Power button icon
+                                let pwr_col = if pwr_resp.hovered() {
+                                    if powered {
+                                        CORAL
+                                    } else {
+                                        MINT
+                                    }
+                                } else if powered {
+                                    with_alpha(MINT, 190)
+                                } else {
+                                    TXT_3
+                                };
+                                if pwr_resp.hovered() {
+                                    painter.circle_filled(
+                                        pwr_rect.center(),
+                                        11.0,
+                                        Color32::from_white_alpha(16),
+                                    );
+                                }
+                                graphics::draw_icon(
+                                    painter,
+                                    pwr_rect.center(),
+                                    12.5,
+                                    Icon::Power,
+                                    pwr_col,
+                                );
+
+                                if pwr_resp
+                                    .on_hover_text(if powered { "Power Off" } else { "Power On" })
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    pending = Some(SidebarAction::TogglePower(idx));
+                                } else if resp.double_clicked() {
+                                    pending = Some(SidebarAction::StartRename(idx));
+                                } else if resp.clicked() {
+                                    pending = Some(SidebarAction::Select(idx));
+                                }
+
+                                // Right-click context menu!
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .context_menu(|ui| {
+                                        ui.set_min_width(168.0);
+                                        if ui
+                                            .button(if powered { "Power Off" } else { "Power On" })
+                                            .clicked()
+                                        {
+                                            pending = Some(SidebarAction::TogglePower(idx));
+                                            ui.close_menu();
+                                        }
+                                        if powered
+                                            && ui
+                                                .button(if paused { "Resume" } else { "Pause" })
+                                                .clicked()
+                                        {
+                                            pending = Some(SidebarAction::TogglePause(idx));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Load .wasm...").clicked() {
+                                            pending = Some(SidebarAction::LoadWasm(idx));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Reload Firmware").clicked() {
+                                            pending = Some(SidebarAction::Reload(idx));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(if auto_rel {
+                                                "Auto-Reload: ON"
+                                            } else {
+                                                "Auto-Reload: OFF"
+                                            })
+                                            .clicked()
+                                        {
+                                            pending = Some(SidebarAction::ToggleAutoReload(idx));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Rename...").clicked() {
+                                            pending = Some(SidebarAction::StartRename(idx));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Duplicate").clicked() {
+                                            pending = Some(SidebarAction::Duplicate(idx));
+                                            ui.close_menu();
+                                        }
+                                        ui.add_enabled_ui(device_count > 1, |ui| {
+                                            if ui
+                                                .button(rich(
+                                                    "Delete",
+                                                    font_medium(12.0),
+                                                    if device_count > 1 { CORAL } else { TXT_3 },
+                                                ))
+                                                .clicked()
+                                            {
+                                                pending = Some(SidebarAction::Delete(idx));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    // Footer quick load + subtle drag-drop hint
+                    ui.horizontal(|ui| {
+                        if chip(ui, "Load .wasm...", false).clicked() {
+                            pending = Some(SidebarAction::LoadWasm(self.active_idx));
+                        }
+                        if chip(ui, "+ Add", true).clicked() {
+                            pending = Some(SidebarAction::AddNew);
+                        }
+                    });
+                    ui.label(rich(
+                        "Right-click device · Drop .wasm",
+                        font_regular(10.0),
+                        TXT_3,
+                    ));
+                });
+        });
+
+        paint_glass_behind(
+            ctx,
+            "devices_sidebar_glass",
+            res.response.rect,
+            CARD_RADIUS,
+            theme::GLASS_ALPHA,
+        );
+
+        if let Some(action) = pending {
+            self.apply_sidebar_action(action);
         }
     }
 
@@ -450,7 +1236,7 @@ impl EmulatorApp {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (dot_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            let col = fps_color(fps);
+                            let col = self.active().status_color();
                             ui.painter()
                                 .circle_filled(dot_rect.center(), 6.0, with_alpha(col, 40));
                             ui.painter().circle_filled(dot_rect.center(), 3.5, col);
@@ -540,13 +1326,18 @@ impl EmulatorApp {
     }
 
     fn draw_card_header(&mut self, ui: &mut egui::Ui, fps: f64, avg_ms: f64) {
-        let tears = self.last_tears();
+        let tears = self.active().last_tears();
+        let powered = self.active().powered_on;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(rich(
-                format!("{fps:.1}"),
+                if powered {
+                    format!("{fps:.1}")
+                } else {
+                    "OFF".to_string()
+                },
                 font_semibold(30.0),
-                fps_color(fps),
+                self.active().status_color(),
             ));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -573,13 +1364,13 @@ impl EmulatorApp {
         graphics::draw_smooth_frametime_curve(
             ui.painter(),
             rect,
-            &self.frame_samples,
+            &self.active().frame_samples,
             FRAME_BUDGET_MS,
         );
     }
 
     fn draw_tab_perf(&mut self, ui: &mut egui::Ui) {
-        if let Some(m) = self.runner.board().history.back().cloned() {
+        if let Some(m) = self.active().runner.board().history.back().cloned() {
             ui.columns(3, |cols| {
                 micro_tile(
                     &mut cols[0],
@@ -649,7 +1440,7 @@ impl EmulatorApp {
         ui.horizontal(|ui| {
             ui.label(rich("QSPI clock", font_regular(12.0), TXT_2));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mhz = self.runner.board().display.qspi_clock_mhz;
+                let mhz = self.active().runner.board().display.qspi_clock_mhz;
                 let cur = if mhz >= 80 { 0 } else { 1 };
                 ui.allocate_ui(Vec2::new(132.0, 24.0), |ui| {
                     let picked = segmented(ui, "qspi_seg", &["80 MHz", "40 MHz"], cur, 24.0);
@@ -659,7 +1450,7 @@ impl EmulatorApp {
                 });
             });
         });
-        let mut dual = self.runner.board().config.dual_core_enabled;
+        let mut dual = self.active().runner.board().config.dual_core_enabled;
         if toggle_row(
             ui,
             "dual_core",
@@ -667,24 +1458,43 @@ impl EmulatorApp {
             "Dual-Core LX7",
             "Parallel strip rendering",
         ) {
-            self.runner.board_mut().config.dual_core_enabled = dual;
+            self.active_mut()
+                .runner
+                .board_mut()
+                .config
+                .dual_core_enabled = dual;
         }
-        toggle_row(
+        let mut rt = self.active().realtime_pacing;
+        if toggle_row(
             ui,
             "realtime",
-            &mut self.realtime_pacing,
+            &mut rt,
             "1:1 Real-Time",
             "Wall-clock paced like real hardware",
-        );
+        ) {
+            self.active_mut().realtime_pacing = rt;
+        }
+        let mut ar = self.active().auto_reload;
+        if toggle_row(
+            ui,
+            "auto_reload",
+            &mut ar,
+            "Auto-Reload .wasm",
+            "Hot-flash when rebuilt on disk",
+        ) {
+            self.active_mut().auto_reload = ar;
+        }
 
         let f64_cycles = self
+            .active()
             .runner
             .board()
             .history
             .back()
             .map(|m| m.cycles.f64_softfloat_cycles)
             .unwrap_or(0);
-        if f64_cycles > 50_000 || !self.bottlenecks.is_empty() {
+        let bottlenecks = self.active().bottlenecks.clone();
+        if f64_cycles > 50_000 || !bottlenecks.is_empty() {
             ui.add_space(8.0);
             section_label(ui, "BOTTLENECKS");
             if f64_cycles > 50_000 {
@@ -697,34 +1507,38 @@ impl EmulatorApp {
                     VIOLET,
                 );
             }
-            for b in self.bottlenecks.iter().take(3) {
+            for b in bottlenecks.iter().take(3) {
                 callout(ui, b, AMBER);
             }
         }
     }
 
     fn draw_tab_3d(&mut self, ui: &mut egui::Ui) {
-        draw_imu_3d_rig(ui, &mut self.runner.board_mut().imu, 190.0);
+        draw_imu_3d_rig(ui, &mut self.active_mut().runner.board_mut().imu, 190.0);
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if chip(ui, "Wrist", false).clicked() {
-                self.runner.board_mut().imu.trigger_wrist_raise();
+                self.active_mut()
+                    .runner
+                    .board_mut()
+                    .imu
+                    .trigger_wrist_raise();
             }
             if chip(ui, "Shake", false).clicked() {
-                self.runner.board_mut().imu.trigger_shake();
+                self.active_mut().runner.board_mut().imu.trigger_shake();
             }
-            let spin = self.runner.board().imu.auto_spin;
+            let spin = self.active().runner.board().imu.auto_spin;
             if chip(ui, "Spin", spin).clicked() {
-                self.runner.board_mut().imu.auto_spin = !spin;
+                self.active_mut().runner.board_mut().imu.auto_spin = !spin;
             }
             if chip(ui, "Flat", false).clicked() {
-                self.runner.board_mut().imu.reset_flat();
+                self.active_mut().runner.board_mut().imu.reset_flat();
             }
         });
         ui.add_space(6.0);
         section_label(ui, "ORIENTATION");
-        let imu = &mut self.runner.board_mut().imu;
+        let imu = &mut self.active_mut().runner.board_mut().imu;
         ui.spacing_mut().slider_width = 170.0;
         ui.add(egui::Slider::new(&mut imu.pitch_deg, -180.0..=180.0).text("Pitch"));
         ui.add(egui::Slider::new(&mut imu.roll_deg, -180.0..=180.0).text("Roll"));
@@ -749,7 +1563,7 @@ impl EmulatorApp {
 
     fn draw_tab_radio(&mut self, ui: &mut egui::Ui) {
         section_label(ui, "WIRELESS");
-        let mut wifi_en = self.runner.board().radio.wifi_enabled;
+        let mut wifi_en = self.active().runner.board().radio.wifi_enabled;
         if toggle_row(
             ui,
             "wifi",
@@ -760,7 +1574,7 @@ impl EmulatorApp {
             self.set_wifi(wifi_en);
         }
         if wifi_en {
-            let ws = self.runner.board().radio.wifi_status;
+            let ws = self.active().runner.board().radio.wifi_status;
             ui.label(rich(
                 format!(
                     "{:?} · {} dBm · {}.{}.{}.{}",
@@ -771,12 +1585,12 @@ impl EmulatorApp {
             ));
         }
 
-        let mut ble_en = self.runner.board().radio.ble_enabled;
+        let mut ble_en = self.active().runner.board().radio.ble_enabled;
         if toggle_row(ui, "ble", &mut ble_en, "BLE 5.0", "-42 KB SRAM · BLE ISR") {
             self.set_ble(ble_en);
         }
         if ble_en {
-            let bs = self.runner.board().radio.ble_status;
+            let bs = self.active().runner.board().radio.ble_status;
             ui.label(rich(
                 format!("{:?} · MTU {} · RX {}", bs.state, bs.mtu, bs.rx_pending),
                 font_mono(10.5),
@@ -790,19 +1604,24 @@ impl EmulatorApp {
                 );
                 if chip(ui, "Send", true).clicked() {
                     let msg = self.ble_input_text.clone();
-                    self.runner.board_mut().inject_ble_rx(msg.as_bytes());
+                    self.active_mut()
+                        .runner
+                        .board_mut()
+                        .inject_ble_rx(msg.as_bytes());
                     self.toast("Sent BLE GATT packet");
                 }
             });
-            if bs.state != BleState::Connected && self.runner.board().radio.ble_peer_connected {
-                self.runner.board_mut().radio.ble_status.state = BleState::Connected;
+            if bs.state != BleState::Connected
+                && self.active().runner.board().radio.ble_peer_connected
+            {
+                self.active_mut().runner.board_mut().radio.ble_status.state = BleState::Connected;
             }
         }
 
         ui.add_space(8.0);
         section_label(ui, "AXP2101 POWER");
         {
-            let board = self.runner.board_mut();
+            let board = self.active_mut().runner.board_mut();
             ui.spacing_mut().slider_width = 150.0;
             ui.horizontal(|ui| {
                 ui.add(egui::Slider::new(&mut board.battery_pct, 0..=100).text("Battery %"));
@@ -852,7 +1671,7 @@ impl EmulatorApp {
             ui.label(rich("UART0 · 115200", font_medium(12.0), TXT_2));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if chip(ui, "Clear", false).clicked() {
-                    self.runner.board_mut().serial_log.clear();
+                    self.active_mut().runner.board_mut().serial_log.clear();
                 }
             });
         });
@@ -871,7 +1690,7 @@ impl EmulatorApp {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        for line in &self.runner.board().serial_log {
+                        for line in &self.active().runner.board().serial_log {
                             ui.label(rich(
                                 line.as_str(),
                                 font_mono(11.0),
@@ -896,7 +1715,28 @@ impl EmulatorApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
-                        let (icon, tip) = if self.paused {
+                        let sb = self.sidebar_expanded;
+                        if dock_button(
+                            ui,
+                            "dock_devices",
+                            Icon::Layers,
+                            if sb {
+                                "Hide devices sidebar"
+                            } else {
+                                "Show devices sidebar"
+                            },
+                            sb.then_some(BLUE),
+                            BLUE,
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_expanded = !sb;
+                        }
+
+                        dock_divider(ui);
+
+                        let paused = self.active().paused;
+                        let (icon, tip) = if paused {
                             (Icon::Play, "Play  (Space)")
                         } else {
                             (Icon::Pause, "Pause  (Space)")
@@ -920,7 +1760,7 @@ impl EmulatorApp {
                             ui,
                             "dock_next",
                             Icon::NextScene,
-                            "Next scene  (B)",
+                            "BOOT button  (B)",
                             None,
                             BLUE,
                         )
@@ -950,7 +1790,7 @@ impl EmulatorApp {
                                 self.active_tab = InspectorTab::Motion3D;
                             }
                         }
-                        let wifi = self.runner.board().radio.wifi_enabled;
+                        let wifi = self.active().runner.board().radio.wifi_enabled;
                         if dock_button(
                             ui,
                             "dock_wifi",
@@ -967,7 +1807,7 @@ impl EmulatorApp {
                         {
                             self.set_wifi(!wifi);
                         }
-                        let ble = self.runner.board().radio.ble_enabled;
+                        let ble = self.active().runner.board().radio.ble_enabled;
                         if dock_button(
                             ui,
                             "dock_ble",
@@ -984,7 +1824,7 @@ impl EmulatorApp {
                         {
                             self.set_ble(!ble);
                         }
-                        let mhz = self.runner.board().display.qspi_clock_mhz;
+                        let mhz = self.active().runner.board().display.qspi_clock_mhz;
                         let bolt_col = if mhz >= 80 { BLUE } else { AMBER };
                         if dock_button(
                             ui,
@@ -1005,6 +1845,19 @@ impl EmulatorApp {
 
                         dock_divider(ui);
 
+                        if dock_button(
+                            ui,
+                            "dock_load",
+                            Icon::FolderOpen,
+                            "Load .wasm firmware...",
+                            None,
+                            CYAN,
+                        )
+                        .clicked()
+                        {
+                            let idx = self.active_idx;
+                            self.pick_and_load_wasm(idx);
+                        }
                         if dock_button(ui, "dock_reload", Icon::Reload, "Reload OS", None, BLUE)
                             .clicked()
                         {
@@ -1043,8 +1896,9 @@ impl EmulatorApp {
 
 impl eframe::App for EmulatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut woke = false;
-        let typing = ctx.wants_keyboard_input();
+        self.handle_dropped_files(ctx);
+
+        let typing = ctx.wants_keyboard_input() || self.renaming_id.is_some();
         let (key_b, key_p, key_space) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::B),
@@ -1053,34 +1907,77 @@ impl eframe::App for EmulatorApp {
             )
         });
         if !typing {
-            if key_b {
-                self.runner.board_mut().buttons.boot_just_pressed = true;
-                woke = true;
+            if key_b && self.active().powered_on {
+                self.active_mut()
+                    .runner
+                    .board_mut()
+                    .buttons
+                    .boot_just_pressed = true;
+                self.active_mut().wake_frame_budget();
             }
             if key_p {
-                self.runner.board_mut().buttons.pwr_just_pressed = true;
-                woke = true;
+                if !self.active().powered_on {
+                    let idx = self.active_idx;
+                    self.apply_sidebar_action(SidebarAction::TogglePower(idx));
+                } else {
+                    self.active_mut()
+                        .runner
+                        .board_mut()
+                        .buttons
+                        .pwr_just_pressed = true;
+                    self.active_mut().wake_frame_budget();
+                }
             }
             if key_space {
                 self.toggle_pause();
             }
         }
-        if woke {
-            self.wake_frame_budget();
+
+        // Tick ALL powered-on devices & check optional auto-reload on rebuilt `.wasm`
+        let active_idx = self.active_idx;
+        let mut notice: Option<String> = None;
+        for idx in 0..self.devices.len() {
+            if let Some(res) = self.devices[idx].check_auto_reload() {
+                match res {
+                    Ok(msg) => {
+                        if idx == active_idx {
+                            self.watch.invalidate_texture();
+                        }
+                        notice = Some(msg);
+                    }
+                    Err(msg) => notice = Some(msg),
+                }
+            }
+            if let Some(err) = self.devices[idx].step_realtime(idx == active_idx) {
+                notice = Some(err);
+            }
+        }
+        if let Some(msg) = notice {
+            self.toast(msg);
         }
 
-        self.step_realtime();
-        self.refresh_telemetry();
-        let (fps, avg_ms) = self.rolling_fps_and_ms();
+        self.active_mut().refresh_telemetry();
+        let (fps, avg_ms) = self.active().rolling_fps_and_ms();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.draw_canvas(ui, fps));
 
+        self.draw_devices_sidebar(ctx);
         self.draw_inspector(ctx, fps, avg_ms);
         self.draw_dock(ctx);
 
         ctx.request_repaint();
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -1431,14 +2328,14 @@ pub fn launch_gui(runner: EmulatorRunner, renderer: GuiRenderer) -> Result<(), S
         wgpu_options,
         multisampling: 4,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Waveshare ESP32-S3 AMOLED 1.75C")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 620.0]),
+            .with_title("Waveshare ESP32-S3 AMOLED 1.75C Studio")
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
 
     let res = eframe::run_native(
-        "Waveshare ESP32-S3 AMOLED 1.75C",
+        "Waveshare ESP32-S3 AMOLED 1.75C Studio",
         options,
         Box::new(move |cc| {
             println!("[GUI] Renderer context initialized cleanly.");

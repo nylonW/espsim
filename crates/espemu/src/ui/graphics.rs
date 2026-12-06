@@ -755,10 +755,14 @@ pub enum Icon {
     Terminal,
     ChevronUp,
     ChevronDown,
+    Layers,
+    Plus,
+    Power,
+    FolderOpen,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 14] = [
+    pub const ALL: [Icon; 18] = [
         Icon::Play,
         Icon::Pause,
         Icon::StepForward,
@@ -773,6 +777,10 @@ impl Icon {
         Icon::Terminal,
         Icon::ChevronUp,
         Icon::ChevronDown,
+        Icon::Layers,
+        Icon::Plus,
+        Icon::Power,
+        Icon::FolderOpen,
     ];
 
     /// Human-readable name (handy for tooltips / accessibility labels).
@@ -792,6 +800,10 @@ impl Icon {
             Icon::Terminal => "Console",
             Icon::ChevronUp => "Collapse",
             Icon::ChevronDown => "Expand",
+            Icon::Layers => "Devices",
+            Icon::Plus => "Add device",
+            Icon::Power => "Power",
+            Icon::FolderOpen => "Load .wasm",
         }
     }
 }
@@ -1077,6 +1089,37 @@ pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, c
         }
         Icon::ChevronDown => {
             pen.polyline(&[(-0.26, -0.13), (0.0, 0.13), (0.26, -0.13)]);
+        }
+        Icon::Layers => {
+            pen.polyline(&[
+                (0.0, -0.36),
+                (0.38, -0.16),
+                (0.0, 0.04),
+                (-0.38, -0.16),
+                (0.0, -0.36),
+            ]);
+            pen.polyline(&[(-0.38, 0.04), (0.0, 0.24), (0.38, 0.04)]);
+            pen.polyline(&[(-0.38, 0.22), (0.0, 0.40), (0.38, 0.22)]);
+        }
+        Icon::Plus => {
+            pen.polyline(&[(-0.32, 0.0), (0.32, 0.0)]);
+            pen.polyline(&[(0.0, -0.32), (0.0, 0.32)]);
+        }
+        Icon::Power => {
+            pen.polyline(&[(0.0, -0.38), (0.0, -0.04)]);
+            pen.arc(0.0, 0.04, 0.32, -0.95, PI + 0.95);
+        }
+        Icon::FolderOpen => {
+            pen.polyline(&[
+                (-0.40, -0.28),
+                (-0.10, -0.28),
+                (0.0, -0.16),
+                (0.40, -0.16),
+                (0.40, 0.32),
+                (-0.40, 0.32),
+                (-0.40, -0.28),
+            ]);
+            pen.polyline(&[(-0.40, -0.02), (0.40, -0.02)]);
         }
     }
 }

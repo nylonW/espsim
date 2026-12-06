@@ -52,6 +52,23 @@ impl EmulatorRunner {
         }
     }
 
+    pub fn wasm_path(&self) -> Option<&Path> {
+        match self {
+            Self::Wasm { path, .. } => Some(path.as_path()),
+            Self::Native { .. } => None,
+        }
+    }
+
+    pub fn display_firmware_name(&self) -> String {
+        match self {
+            Self::Wasm { path, .. } => path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string()),
+            Self::Native { .. } => "native-starter".to_string(),
+        }
+    }
+
     pub fn board(&self) -> &VirtualBoard {
         match self {
             Self::Wasm { runner, .. } => runner.board(),
