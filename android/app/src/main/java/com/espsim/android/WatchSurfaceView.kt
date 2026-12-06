@@ -36,7 +36,6 @@ class WatchSurfaceView @JvmOverloads constructor(
     var listener: Listener? = null
     var showTearOverlay: Boolean = true
     var lastTearRow: Int = -1
-    var brightness: Int = 235
 
     private val framebuffer: Bitmap = Bitmap.createBitmap(
         NativeSim.DISPLAY_SIZE,
@@ -70,9 +69,6 @@ class WatchSurfaceView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         color = Color.argb(230, 6, 8, 12)
     }
-    private val dimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
     private val tearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(220, 251, 113, 133)
         strokeWidth = 4f
@@ -94,12 +90,31 @@ class WatchSurfaceView @JvmOverloads constructor(
         textSize = 24f
     }
 
-    fun updateFramebuffer(pixelBuf: ByteBuffer, tearRow: Int, displayBrightness: Int) {
+    fun updateFramebuffer(pixelBuf: ByteBuffer, tearRow: Int) {
         pixelBuf.rewind()
         framebuffer.copyPixelsFromBuffer(pixelBuf)
         lastTearRow = tearRow
-        brightness = displayBrightness
         invalidate()
+    }
+
+    /** Release any active touches or held side buttons (e.g. on pause / focus loss). */
+    fun clearActiveInputs() {
+        val hadBtn = pwrPointerId != MotionEvent.INVALID_POINTER_ID ||
+            bootPointerId != MotionEvent.INVALID_POINTER_ID
+        val hadTouch = activeTouch0 != null || activeTouch1 != null
+        pwrPointerId = MotionEvent.INVALID_POINTER_ID
+        bootPointerId = MotionEvent.INVALID_POINTER_ID
+        activeTouch0 = null
+        activeTouch1 = null
+        if (hadBtn) {
+            listener?.onSideButtonsChanged(bootPressed = false, pwrPressed = false)
+        }
+        if (hadTouch) {
+            listener?.onWatchTouch(0, 0, 0, 0, 0, 0, 1)
+        }
+        if (hadBtn || hadTouch) {
+            invalidate()
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -181,18 +196,11 @@ class WatchSurfaceView @JvmOverloads constructor(
         canvas.drawCircle(cx, cy, bezelOuterRadius - density, bezelRimPaint)
         canvas.drawCircle(cx, cy, screenRadius + 1.6f * density, innerRecessPaint)
 
-        // 466x466 circular AMOLED glass
+        // 466x466 circular AMOLED glass (brightness scaling is already applied by Co5300Display)
         canvas.save()
         canvas.clipPath(clipPath)
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(framebuffer, null, screenRect, bitmapPaint)
-
-        // Reflect CO5300 hardware brightness register (0..255) visually
-        if (brightness < 250) {
-            val dimAlpha = ((255 - brightness) * 0.72f).toInt().coerceIn(0, 210)
-            dimPaint.color = Color.argb(dimAlpha, 0, 0, 0)
-            canvas.drawRect(screenRect, dimPaint)
-        }
 
         // Optional TE tearing scanline marker
         if (showTearOverlay && lastTearRow in 0 until NativeSim.DISPLAY_SIZE) {
@@ -251,11 +259,11 @@ class WatchSurfaceView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val px = event.getX(actionIdx)
                 val py = event.getY(actionIdx)
-                if (pwrHit.contains(px, py)) {
+                if (pwrHit.contains(px, py) && pwrPointerId == MotionEvent.INVALID_POINTER_ID) {
                     pwrPointerId = actionId
                     buttonsChanged = true
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                } else if (bootHit.contains(px, py)) {
+                } else if (bootHit.contains(px, py) && bootPointerId == MotionEvent.INVALID_POINTER_ID) {
                     bootPointerId = actionId
                     buttonsChanged = true
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)

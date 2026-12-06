@@ -19,6 +19,7 @@ import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
@@ -33,10 +34,13 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.FrameCallback {
 
@@ -62,6 +66,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
 
     private var sim: NativeSim? = null
     private val pixelBuffer: ByteBuffer = ByteBuffer.allocateDirect(NativeSim.PIXEL_BUFFER_BYTES)
+    private val loadExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var loadingWasm = false
 
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
@@ -212,6 +219,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
     override fun onPause() {
         super.onPause()
         stopFrameLoop()
+        clearLatchedInputs()
         sensorManager.unregisterListener(this)
         if (batteryReceiverRegistered) {
             unregisterReceiver(batteryReceiver)
@@ -219,11 +227,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            clearLatchedInputs()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         stopFrameLoop()
+        loadExecutor.shutdownNow()
         sim?.close()
         sim = null
+    }
+
+    private fun clearLatchedInputs() {
+        hwBootPressed = false
+        hwPwrPressed = false
+        touchBootPressed = false
+        touchPwrPressed = false
+        if (::watchView.isInitialized) {
+            watchView.clearActiveInputs()
+        }
+        sim?.setTouch(0)
+        sim?.setButtons(bootPressed = false, pwrPressed = false)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -283,19 +311,37 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(): Int {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+    }
+
+    private fun remapSensorToDisplay(rawX: Float, rawY: Float): Pair<Float, Float> {
+        return when (currentDisplayRotation()) {
+            Surface.ROTATION_90 -> -rawY to rawX
+            Surface.ROTATION_180 -> -rawX to -rawY
+            Surface.ROTATION_270 -> rawY to -rawX
+            else -> rawX to rawY
+        }
+    }
+
     override fun onSensorChanged(event: SensorEvent) {
         if (!usePhoneImu) return
         when (event.sensor.type) {
             Sensor.TYPE_ACCELEROMETER -> {
-                // Android portrait coordinates map 1:1 to QMI8658 body coordinates:
-                // Flat face-up => (0, 0, +1g); tilt right => ax < 0; tilt down => ay > 0.
-                liveAxG = event.values[0] / GRAVITY_MS2
-                liveAyG = event.values[1] / GRAVITY_MS2
+                val (rx, ry) = remapSensorToDisplay(event.values[0], event.values[1])
+                liveAxG = rx / GRAVITY_MS2
+                liveAyG = ry / GRAVITY_MS2
                 liveAzG = event.values[2] / GRAVITY_MS2
             }
             Sensor.TYPE_GYROSCOPE -> {
-                liveGxDps = event.values[0] * RAD_TO_DEG
-                liveGyDps = event.values[1] * RAD_TO_DEG
+                val (rx, ry) = remapSensorToDisplay(event.values[0], event.values[1])
+                liveGxDps = rx * RAD_TO_DEG
+                liveGyDps = ry * RAD_TO_DEG
                 liveGzDps = event.values[2] * RAD_TO_DEG
             }
         }
@@ -326,18 +372,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
         }
         lastFrameNanos = frameTimeNanos
 
-        if (!paused) {
+        if (!paused && !loadingWasm) {
             val engine = sim
             if (engine != null) {
                 val (stepped, telemetry) = engine.stepTick(dtSec, realtimePacing, pixelBuffer)
-                if (stepped > 0) {
-                    watchView.updateFramebuffer(pixelBuffer, telemetry.lastTearRow, telemetry.brightness)
-                    frametimeGraph.pushSample(telemetry.frameTimeMs)
-                }
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastHudUpdateMs >= 65L) {
-                    lastHudUpdateMs = nowMs
-                    updateHud(telemetry, engine)
+                if (stepped < 0) {
+                    paused = true
+                    pauseBtn.text = "Play"
+                    refreshButtonStyles()
+                    val err = engine.getLastError().ifBlank { "Guest WASM execution trapped" }
+                    toast("Sim paused: $err")
+                } else {
+                    if (stepped > 0) {
+                        watchView.updateFramebuffer(pixelBuffer, telemetry.lastTearRow)
+                        frametimeGraph.pushSample(telemetry.frameTimeMs)
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastHudUpdateMs >= 65L) {
+                        lastHudUpdateMs = nowMs
+                        updateHud(telemetry, engine)
+                    }
                 }
             }
         }
@@ -347,9 +401,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
 
     private fun stepAndRenderOnce() {
         val engine = sim ?: return
-        val (_, telemetry) = engine.stepTick(1f / 60f, false, pixelBuffer)
-        watchView.updateFramebuffer(pixelBuffer, telemetry.lastTearRow, telemetry.brightness)
-        frametimeGraph.pushSample(telemetry.frameTimeMs)
+        val (stepped, telemetry) = engine.stepTick(1f / 60f, false, pixelBuffer)
+        if (stepped > 0) {
+            watchView.updateFramebuffer(pixelBuffer, telemetry.lastTearRow)
+            frametimeGraph.pushSample(telemetry.frameTimeMs)
+        }
         updateHud(telemetry, engine)
     }
 
@@ -383,7 +439,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
                     srcLabel,
                     t.imuAx, t.imuAy, t.imuAz,
                     t.imuPitchDeg, t.imuRollDeg,
-                    liveGxDps, liveGyDps, liveGzDps
+                    t.imuGx, t.imuGy, t.imuGz
                 )
             }
             PanelTab.PERF -> {
@@ -437,18 +493,47 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
         sim?.loadNativeStarter()
     }
 
+    private fun isAllowedAppOwnedFile(file: File): Boolean {
+        return try {
+            val canonical = file.canonicalFile
+            val allowedRoots = listOfNotNull(getExternalFilesDir(null)?.canonicalFile, filesDir.canonicalFile)
+            allowedRoots.any { root ->
+                canonical.path == root.path || canonical.path.startsWith(root.path + File.separator)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readBoundedStream(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     private fun tryLoadFromIntent(intent: Intent?): Boolean {
         if (intent == null) return false
         val pathExtra = intent.getStringExtra("wasm")
         if (!pathExtra.isNullOrBlank()) {
-            val file = File(pathExtra)
-            if (file.exists()) {
-                return loadWasmFromFile(file)
+            val candidate = File(pathExtra).let { f ->
+                if (f.isAbsolute) f else File(getExternalFilesDir(null), pathExtra)
+            }
+            if (!isAllowedAppOwnedFile(candidate)) {
+                toast("Blocked path outside app files directory")
+                return false
+            }
+            if (candidate.exists()) {
+                return loadWasmFromFile(candidate)
             } else {
-                // Also resolve relative to app external files dir
-                val rel = File(getExternalFilesDir(null), pathExtra)
-                if (rel.exists()) return loadWasmFromFile(rel)
-                toast("WASM file not found: $pathExtra")
+                toast("WASM file not found: ${candidate.name}")
             }
         }
         val dataUri = intent.data
@@ -468,8 +553,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
 
     private fun loadWasmFromAsset(fileName: String): Boolean {
         return try {
-            val bytes = assets.open("os/$fileName").use { it.readBytes() }
-            loadWasmBytes(bytes, fileName)
+            val bytes = assets.open("os/$fileName").use {
+                readBoundedStream(it, NativeSim.MAX_WASM_BYTES)
+            } ?: run {
+                toast("Asset exceeds 16 MiB limit")
+                return false
+            }
+            loadWasmBytesAsync(bytes, fileName)
+            true
         } catch (e: Exception) {
             toast("Asset load failed: ${e.message}")
             false
@@ -477,9 +568,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
     }
 
     private fun loadWasmFromFile(file: File): Boolean {
+        if (file.length() > NativeSim.MAX_WASM_BYTES) {
+            toast("WASM file exceeds 16 MiB limit")
+            return false
+        }
         return try {
-            val bytes = file.readBytes()
-            loadWasmBytes(bytes, file.name)
+            val bytes = file.inputStream().use {
+                readBoundedStream(it, NativeSim.MAX_WASM_BYTES)
+            } ?: return false
+            loadWasmBytesAsync(bytes, file.name)
+            true
         } catch (e: Exception) {
             toast("File load failed: ${e.message}")
             false
@@ -487,27 +585,51 @@ class MainActivity : AppCompatActivity(), SensorEventListener, Choreographer.Fra
     }
 
     private fun loadWasmFromUri(uri: Uri): Boolean {
-        return try {
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return false
-            val displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "custom.wasm"
-            loadWasmBytes(bytes, displayName)
-        } catch (e: Exception) {
-            toast("Could not open WASM: ${e.message}")
-            false
+        val displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "custom.wasm"
+        loadingWasm = true
+        titleText.text = "Loading $displayName..."
+        loadExecutor.execute {
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use {
+                    readBoundedStream(it, NativeSim.MAX_WASM_BYTES)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (bytes == null) {
+                runOnUiThread {
+                    loadingWasm = false
+                    toast("Failed to read WASM (or file > 16 MiB)")
+                }
+                return@execute
+            }
+            compileAndActivateOnWorker(bytes, displayName)
+        }
+        return true
+    }
+
+    private fun loadWasmBytesAsync(bytes: ByteArray, displayName: String) {
+        loadingWasm = true
+        titleText.text = "Compiling $displayName..."
+        loadExecutor.execute {
+            compileAndActivateOnWorker(bytes, displayName)
         }
     }
 
-    private fun loadWasmBytes(bytes: ByteArray, displayName: String): Boolean {
+    private fun compileAndActivateOnWorker(bytes: ByteArray, displayName: String) {
         val err = sim?.loadWasm(bytes)
-        return if (err == null) {
-            loadedOsName = displayName
-            toast("Loaded $displayName (${bytes.size / 1024} KB)")
-            stepAndRenderOnce()
-            true
-        } else {
-            toast("WASM error: $err")
-            false
+        runOnUiThread {
+            loadingWasm = false
+            if (err == null) {
+                loadedOsName = displayName
+                paused = false
+                pauseBtn.text = "Pause"
+                refreshButtonStyles()
+                toast("Loaded $displayName (${bytes.size / 1024} KB)")
+                stepAndRenderOnce()
+            } else {
+                toast("WASM error: $err")
+            }
         }
     }
 

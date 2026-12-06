@@ -4,6 +4,63 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="$ROOT_DIR/android"
 
+BUILD_TYPE="debug"
+ABIS=("arm64-v8a")
+EXTRA_WASMS=()
+API_LEVEL=26
+
+resolve_abs_path() {
+  local p="$1"
+  if [ -f "$p" ]; then
+    echo "$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
+  else
+    echo "$p"
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release)
+      BUILD_TYPE="release"
+      shift
+      ;;
+    --all-abis)
+      ABIS=("arm64-v8a" "x86_64")
+      shift
+      ;;
+    --abi)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --abi requires a value (arm64-v8a or x86_64)" >&2
+        exit 1
+      fi
+      ABIS=("$2")
+      shift 2
+      ;;
+    --wasm)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --wasm requires a file path" >&2
+        exit 1
+      fi
+      EXTRA_WASMS+=("$(resolve_abs_path "$2")")
+      shift 2
+      ;;
+    -h|--help)
+      cat <<EOF
+Usage: $(basename "$0") [options]
+  --wasm <path>     Bundle an extra .wasm OS into assets/os/ (repeatable)
+  --abi <abi>       Target a single Android ABI (arm64-v8a or x86_64; default: arm64-v8a)
+  --all-abis        Build both arm64-v8a (physical phones) and x86_64 (emulators)
+  --release         Build release APK instead of debug APK
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
 # Auto-discover cargo/rustup (supports standard rustup + Homebrew rustup on macOS)
 for p in "/opt/homebrew/opt/rustup/bin" "$HOME/.cargo/bin"; do
   if [ -d "$p" ] && [[ ":$PATH:" != *":$p:"* ]]; then
@@ -71,46 +128,6 @@ if [ ! -d "$NDK_BIN" ]; then
   exit 1
 fi
 
-BUILD_TYPE="debug"
-ABIS=("arm64-v8a")
-EXTRA_WASMS=()
-API_LEVEL=26
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --release)
-      BUILD_TYPE="release"
-      shift
-      ;;
-    --all-abis)
-      ABIS=("arm64-v8a" "x86_64")
-      shift
-      ;;
-    --abi)
-      ABIS=("$2")
-      shift 2
-      ;;
-    --wasm)
-      EXTRA_WASMS+=("$2")
-      shift 2
-      ;;
-    -h|--help)
-      cat <<EOF
-Usage: $(basename "$0") [options]
-  --wasm <path>     Bundle an extra .wasm OS into assets/os/ (repeatable)
-  --abi <abi>       Target a single Android ABI (arm64-v8a or x86_64; default: arm64-v8a)
-  --all-abis        Build both arm64-v8a (physical phones) and x86_64 (emulators)
-  --release         Build release APK instead of debug APK
-EOF
-      exit 0
-      ;;
-    *)
-      echo "Unknown argument: $1" >&2
-      exit 1
-      ;;
-  esac
-done
-
 echo "==> [1/3] Building bundled os_starter.wasm..."
 cd "$ROOT_DIR"
 cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
@@ -132,6 +149,8 @@ if [ ${#EXTRA_WASMS[@]} -gt 0 ]; then
 fi
 
 echo "==> [2/3] Cross-compiling libespsim_android.so (${ABIS[*]})..."
+# Clean jniLibs first so switching between --all-abis and single --abi never packages stale .so files
+rm -rf "$ANDROID_DIR/app/src/main/jniLibs"
 for abi in "${ABIS[@]}"; do
   case "$abi" in
     arm64-v8a)

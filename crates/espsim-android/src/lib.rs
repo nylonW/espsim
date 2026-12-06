@@ -9,13 +9,15 @@
 //! - Android local timezone -> PCF85063 RTC
 //! - Android `HttpURLConnection` -> non-blocking Wi-Fi HTTP/HTTPS bridge
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use esp32s3_soc::http_bridge::{HttpCompleted, HttpFetcher};
 use esp32s3_soc::profiler::{CycleBreakdown, FrameMetrics};
 use esp32s3_soc::{SocConfig, VirtualBoard};
-use esp32s3_wasm_vm::WasmGuestRunner;
+use esp32s3_wasm_vm::{WasmGuestRunner, MAX_WASM_MODULE_BYTES};
 use jni::objects::{GlobalRef, JByteArray, JClass, JFloatArray, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
@@ -25,7 +27,19 @@ use waveshare_175c_hal::types::{ImuSample, TouchPoint, TouchState};
 use waveshare_175c_hal::WaveshareOs;
 
 const PIXEL_BUFFER_BYTES: usize = DISPLAY_PIXELS * 4;
-const TELEMETRY_LEN: usize = 24;
+const TELEMETRY_LEN: usize = 27;
+
+type SessionRegistry = Mutex<HashMap<jlong, Arc<Mutex<SimSession>>>>;
+
+fn session_registry() -> &'static SessionRegistry {
+    static REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_session_id() -> jlong {
+    static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 enum AndroidRunner {
     Wasm {
@@ -152,6 +166,7 @@ impl SimSession {
             native_slowdown_factor: prev.config.native_slowdown_factor,
             wifi_enabled_default: prev.radio.wifi_enabled,
             ble_enabled_default: prev.radio.ble_enabled,
+            ..prev.config
         };
         let mut board = VirtualBoard::new(cfg);
         board.rtc_utc_offset_sec = self.utc_offset_sec;
@@ -339,17 +354,21 @@ impl SimSession {
         out[21] = board.imu.roll_deg;
         out[22] = board.display.brightness as f32;
         out[23] = frame_index;
+        out[24] = imu.gx;
+        out[25] = imu.gy;
+        out[26] = imu.gz;
     }
 }
 
 fn with_session<R, F: FnOnce(&mut SimSession) -> R>(handle: jlong, f: F) -> Option<R> {
-    if handle == 0 {
+    if handle <= 0 {
         return None;
     }
-    let ptr = handle as *const Mutex<SimSession>;
-    // SAFETY: handle was created via `Box::into_raw` in `nativeCreate` and lives until `nativeDestroy`.
-    let mutex = unsafe { &*ptr };
-    let mut guard = mutex.lock().ok()?;
+    let session = {
+        let map = session_registry().lock().ok()?;
+        map.get(&handle).cloned()?
+    };
+    let mut guard = session.lock().ok()?;
     Some(f(&mut guard))
 }
 
@@ -450,8 +469,14 @@ pub extern "system" fn Java_com_espsim_android_NativeSim_nativeCreate(
         ..Default::default()
     };
     let fetcher = make_android_http_fetcher(&mut env, &class);
-    let session = SimSession::new(cfg, utc_offset_sec, fetcher);
-    Box::into_raw(Box::new(Mutex::new(session))) as jlong
+    let session = Arc::new(Mutex::new(SimSession::new(cfg, utc_offset_sec, fetcher)));
+    let id = next_session_id();
+    if let Ok(mut map) = session_registry().lock() {
+        map.insert(id, session);
+        id
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
@@ -460,11 +485,9 @@ pub extern "system" fn Java_com_espsim_android_NativeSim_nativeDestroy(
     _class: JClass,
     handle: jlong,
 ) {
-    if handle != 0 {
-        let ptr = handle as *mut Mutex<SimSession>;
-        // SAFETY: `handle` was allocated via `Box::into_raw` and is freed once here.
-        unsafe {
-            drop(Box::from_raw(ptr));
+    if handle > 0 {
+        if let Ok(mut map) = session_registry().lock() {
+            map.remove(&handle);
         }
     }
 }
@@ -476,6 +499,19 @@ pub extern "system" fn Java_com_espsim_android_NativeSim_nativeLoadWasm(
     handle: jlong,
     wasm_bytes: JByteArray,
 ) -> jstring {
+    match env.get_array_length(&wasm_bytes) {
+        Ok(len) if len < 0 || (len as usize) > MAX_WASM_MODULE_BYTES => {
+            return to_jstring(
+                &env,
+                &format!(
+                    "WASM module exceeds {} MiB limit",
+                    MAX_WASM_MODULE_BYTES / (1024 * 1024)
+                ),
+            );
+        }
+        Err(e) => return to_jstring(&env, &format!("Failed to inspect WASM array: {e}")),
+        _ => {}
+    }
     let bytes = match env.convert_byte_array(wasm_bytes) {
         Ok(b) => b,
         Err(e) => return to_jstring(&env, &format!("Failed to read WASM bytes: {e}")),
@@ -546,13 +582,16 @@ pub extern "system" fn Java_com_espsim_android_NativeSim_nativeStepTick(
         match s.step_tick(dt_sec, realtime_pacing == JNI_TRUE) {
             Ok(n) => {
                 stepped = n;
-                if let Some((ptr, _cap)) = buf_ptr_len {
-                    let src = &s.runner.board().display.presented_rgba;
-                    if src.len() >= PIXEL_BUFFER_BYTES {
-                        // SAFETY: Direct ByteBuffer is verified non-null and >= PIXEL_BUFFER_BYTES.
-                        let dst =
-                            unsafe { std::slice::from_raw_parts_mut(ptr, PIXEL_BUFFER_BYTES) };
-                        dst.copy_from_slice(&src[..PIXEL_BUFFER_BYTES]);
+                // Only copy the 868 KB RGBA framebuffer when at least one new frame rendered!
+                if n > 0 {
+                    if let Some((ptr, _cap)) = buf_ptr_len {
+                        let src = &s.runner.board().display.presented_rgba;
+                        if src.len() >= PIXEL_BUFFER_BYTES {
+                            // SAFETY: Direct ByteBuffer is verified non-null and >= PIXEL_BUFFER_BYTES.
+                            let dst =
+                                unsafe { std::slice::from_raw_parts_mut(ptr, PIXEL_BUFFER_BYTES) };
+                            dst.copy_from_slice(&src[..PIXEL_BUFFER_BYTES]);
+                        }
                     }
                 }
                 s.fill_telemetry(&mut telemetry);

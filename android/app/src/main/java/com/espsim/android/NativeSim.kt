@@ -32,10 +32,13 @@ data class Telemetry(
     val imuPitchDeg: Float = 0f,
     val imuRollDeg: Float = 0f,
     val brightness: Int = 235,
-    val frameIndex: Long = 0L
+    val frameIndex: Long = 0L,
+    val imuGx: Float = 0f,
+    val imuGy: Float = 0f,
+    val imuGz: Float = 0f
 ) {
     companion object {
-        const val RAW_LEN = 24
+        const val RAW_LEN = 27
 
         fun fromRaw(raw: FloatArray): Telemetry {
             if (raw.size < RAW_LEN) return Telemetry()
@@ -63,7 +66,10 @@ data class Telemetry(
                 imuPitchDeg = raw[20],
                 imuRollDeg = raw[21],
                 brightness = raw[22].toInt().coerceIn(0, 255),
-                frameIndex = raw[23].toLong()
+                frameIndex = raw[23].toLong(),
+                imuGx = raw[24],
+                imuGy = raw[25],
+                imuGz = raw[26]
             )
         }
     }
@@ -86,16 +92,19 @@ class NativeSim(
     val isOpen: Boolean
         get() = handle != 0L
 
+    @Synchronized
     fun loadWasm(bytes: ByteArray): String? {
         if (handle == 0L) return "Simulator not initialized"
         val err = nativeLoadWasm(handle, bytes)
         return err.ifEmpty { null }
     }
 
+    @Synchronized
     fun loadNativeStarter() {
         if (handle != 0L) nativeLoadNativeStarter(handle)
     }
 
+    @Synchronized
     fun reload(): String? {
         if (handle == 0L) return "Simulator not initialized"
         val err = nativeReload(handle)
@@ -104,8 +113,9 @@ class NativeSim(
 
     /**
      * Advance the simulated ESP32-S3 by `dtSec`, copy the 466x466 RGBA framebuffer into
-     * `pixelBuf`, and return the number of frames stepped plus latest hardware telemetry.
+     * `pixelBuf` when a frame stepped, and return the frame count plus latest telemetry.
      */
+    @Synchronized
     fun stepTick(
         dtSec: Float,
         realtimePacing: Boolean,
@@ -191,6 +201,7 @@ class NativeSim(
 
     fun getLastError(): String = if (handle != 0L) nativeGetLastError(handle) else ""
 
+    @Synchronized
     override fun close() {
         if (handle != 0L) {
             nativeDestroy(handle)
@@ -201,6 +212,7 @@ class NativeSim(
     companion object {
         const val DISPLAY_SIZE = 466
         const val PIXEL_BUFFER_BYTES = DISPLAY_SIZE * DISPLAY_SIZE * 4
+        const val MAX_WASM_BYTES = 16 * 1024 * 1024
 
         init {
             System.loadLibrary("espsim_android")
@@ -209,43 +221,55 @@ class NativeSim(
         /**
          * Invoked from Rust background worker thread when the guest OS performs a Wi-Fi
          * `BoardHal::http_get(url)` call. Returns `[status_hi, status_lo, body...]`, or `null`.
+         * Enforces explicit `http`/`https` redirect validation (max 3 hops) and 32 KB body cap.
          */
         @JvmStatic
         fun hostHttpGet(urlStr: String): ByteArray? {
-            var conn: HttpURLConnection? = null
-            return try {
-                val url = URL(urlStr)
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "espsim-android/0.1")
-                }
-                val code = conn.responseCode
-                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-                val out = ByteArrayOutputStream()
-                out.write((code ushr 8) and 0xFF)
-                out.write(code and 0xFF)
-                if (stream != null) {
-                    stream.use { input ->
-                        val buf = ByteArray(4096)
-                        var total = 0
-                        val maxBody = 32 * 1024
-                        while (total < maxBody) {
-                            val n = input.read(buf, 0, minOf(buf.size, maxBody - total))
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            total += n
+            var currentUrl = urlStr
+            for (hop in 0..3) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val url = URL(currentUrl)
+                    val proto = url.protocol.lowercase()
+                    if (proto != "https" && proto != "http") return null
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 5000
+                        readTimeout = 8000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "espsim-android/0.1")
+                    }
+                    val code = conn.responseCode
+                    if (code in 301..308 && code != 304 && hop < 3) {
+                        val loc = conn.getHeaderField("Location") ?: return null
+                        currentUrl = URL(url, loc).toString()
+                        continue
+                    }
+                    val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                    val out = ByteArrayOutputStream()
+                    out.write((code ushr 8) and 0xFF)
+                    out.write(code and 0xFF)
+                    if (stream != null) {
+                        stream.use { input ->
+                            val buf = ByteArray(4096)
+                            var total = 0
+                            val maxBody = 32 * 1024
+                            while (total < maxBody) {
+                                val n = input.read(buf, 0, minOf(buf.size, maxBody - total))
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                total += n
+                            }
                         }
                     }
+                    return out.toByteArray()
+                } catch (_: Exception) {
+                    return null
+                } finally {
+                    conn?.disconnect()
                 }
-                out.toByteArray()
-            } catch (_: Exception) {
-                null
-            } finally {
-                conn?.disconnect()
             }
+            return null
         }
 
         @JvmStatic

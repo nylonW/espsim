@@ -15,7 +15,15 @@ BUILD_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --wasm)
-      WASM_PATH="$2"
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --wasm requires a file path" >&2
+        exit 1
+      fi
+      if [ -f "$2" ]; then
+        WASM_PATH="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+      else
+        WASM_PATH="$2"
+      fi
       shift 2
       ;;
     --hot-reload)
