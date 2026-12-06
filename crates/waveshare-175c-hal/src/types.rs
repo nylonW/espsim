@@ -144,6 +144,46 @@ pub struct WifiStatus {
     pub rx_packets: u32,
 }
 
+/// Discovered 2.4 GHz Wi-Fi Access Point from `BoardHal::wifi_scan_results`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct WifiApRecord {
+    pub ssid: [u8; 32],
+    pub ssid_len: u8,
+    pub rssi_dbm: i8,
+    pub channel: u8,
+    /// `true` = Open network (no password), `false` = WPA2/WPA3 secured.
+    pub auth_open: bool,
+}
+
+impl WifiApRecord {
+    #[inline]
+    pub fn ssid_bytes(&self) -> &[u8] {
+        let n = (self.ssid_len as usize).min(32);
+        &self.ssid[..n]
+    }
+}
+
+/// Async non-blocking HTTP request state (never stalls the 60 FPS UI loop!).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HttpState {
+    #[default]
+    Idle = 0,
+    Pending = 1,
+    Done = 2,
+    Error = 3,
+}
+
+/// Result returned by `BoardHal::http_poll`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct HttpPollResult {
+    pub state: HttpState,
+    pub http_code: u16,
+    pub body_len: u32,
+}
+
 /// ESP32-S3 Bluetooth 5 LE state (enabling BLE reserves ~42 KB Internal SRAM
 /// and adds periodic BLE radio event overhead!).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

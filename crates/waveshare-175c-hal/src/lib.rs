@@ -98,11 +98,31 @@ pub trait BoardHal {
     /// Hardware cost: reserves ~72 KB Internal SRAM and injects Core 0 Wi-Fi ISR jitter!
     fn wifi_set_enabled(&mut self, enabled: bool);
 
-    /// Connect to a simulated/bridged Wi-Fi network.
+    /// Connect to a 2.4 GHz Wi-Fi network (real AP on ESP32-S3, host-bridged in emulator).
     fn wifi_connect(&mut self, ssid: &str, password: &str);
+
+    /// Disconnect from the current Wi-Fi network without disabling the radio.
+    fn wifi_disconnect(&mut self);
+
+    /// Start an asynchronous 2.4 GHz Wi-Fi Access Point scan.
+    fn wifi_scan_start(&mut self);
+
+    /// Copy discovered Wi-Fi Access Points into `out`, returning the number of APs written.
+    fn wifi_scan_results(&self, out: &mut [WifiApRecord]) -> usize;
 
     /// Query current Wi-Fi state, RSSI, IP, and packet counters.
     fn wifi_status(&self) -> WifiStatus;
+
+    /// Start a non-blocking HTTP/HTTPS GET request over the active Wi-Fi connection.
+    ///
+    /// - In `espemu`: bridges transparently to the **host machine's real internet** on a background thread.
+    /// - On real ESP32-S3: maps to `esp-idf-svc` / `reqwless` HTTP client.
+    /// - Returns a non-zero `req_id` on launch, or `0` if Wi-Fi is not connected.
+    fn http_get(&mut self, url: &str) -> u32;
+
+    /// Poll an in-flight HTTP request without blocking the 60 FPS render loop.
+    /// When `state == HttpState::Done`, writes up to `out_buf.len()` bytes of the response body.
+    fn http_poll(&mut self, req_id: u32, out_buf: &mut [u8]) -> HttpPollResult;
 
     /// Enable or disable Bluetooth 5 LE.
     /// Hardware cost: reserves ~42 KB Internal SRAM and adds BLE connection-interval ISR overhead!

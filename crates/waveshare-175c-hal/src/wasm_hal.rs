@@ -42,7 +42,12 @@ extern "C" {
 
     fn esp_wifi_set_enabled(enabled: u32);
     fn esp_wifi_connect(ssid_ptr: u32, ssid_len: u32, pass_ptr: u32, pass_len: u32);
+    fn esp_wifi_disconnect();
+    fn esp_wifi_scan_start();
+    fn esp_wifi_scan_results(out_ptr: u32, max_count: u32) -> u32;
     fn esp_wifi_status(out_ptr: u32);
+    fn esp_http_get(url_ptr: u32, url_len: u32) -> u32;
+    fn esp_http_poll(req_id: u32, buf_ptr: u32, buf_len: u32, res_ptr: u32);
     fn esp_ble_set_enabled(enabled: u32);
     fn esp_ble_set_advertising(advertising: u32, name_ptr: u32, name_len: u32);
     fn esp_ble_status(out_ptr: u32);
@@ -186,10 +191,39 @@ impl BoardHal for WasmBoardHal {
         }
     }
 
+    fn wifi_disconnect(&mut self) {
+        unsafe { esp_wifi_disconnect() }
+    }
+
+    fn wifi_scan_start(&mut self) {
+        unsafe { esp_wifi_scan_start() }
+    }
+
+    fn wifi_scan_results(&self, out: &mut [WifiApRecord]) -> usize {
+        unsafe { esp_wifi_scan_results(out.as_mut_ptr() as u32, out.len() as u32) as usize }
+    }
+
     fn wifi_status(&self) -> WifiStatus {
         let mut out = WifiStatus::default();
         unsafe { esp_wifi_status(&mut out as *mut WifiStatus as u32) };
         out
+    }
+
+    fn http_get(&mut self, url: &str) -> u32 {
+        unsafe { esp_http_get(url.as_ptr() as u32, url.len() as u32) }
+    }
+
+    fn http_poll(&mut self, req_id: u32, out_buf: &mut [u8]) -> HttpPollResult {
+        let mut res = HttpPollResult::default();
+        unsafe {
+            esp_http_poll(
+                req_id,
+                out_buf.as_mut_ptr() as u32,
+                out_buf.len() as u32,
+                &mut res as *mut HttpPollResult as u32,
+            );
+        }
+        res
     }
 
     fn ble_set_enabled(&mut self, enabled: bool) {

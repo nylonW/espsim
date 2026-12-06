@@ -18,7 +18,7 @@ use instrument::{
 use wasmtime::{
     Caller, Config, Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc,
 };
-use waveshare_175c_hal::types::{ColorMode, MemoryRegion};
+use waveshare_175c_hal::types::{ColorMode, MemoryRegion, WifiApRecord};
 use waveshare_175c_hal::BoardHal;
 
 struct HostState {
@@ -366,11 +366,76 @@ impl WasmGuestRunner {
 
         wrap(linker.func_wrap(
             "env",
+            "esp_wifi_disconnect",
+            |mut caller: Caller<'_, HostState>| {
+                harvest_cycles_caller(&mut caller);
+                caller.data_mut().board.wifi_disconnect();
+            },
+        ))?;
+
+        wrap(linker.func_wrap(
+            "env",
+            "esp_wifi_scan_start",
+            |mut caller: Caller<'_, HostState>| {
+                harvest_cycles_caller(&mut caller);
+                caller.data_mut().board.wifi_scan_start();
+            },
+        ))?;
+
+        wrap(linker.func_wrap(
+            "env",
+            "esp_wifi_scan_results",
+            |mut caller: Caller<'_, HostState>, out_ptr: u32, max_count: u32| -> u32 {
+                harvest_cycles_caller(&mut caller);
+                let cap = (max_count as usize).min(16);
+                let mut aps = vec![WifiApRecord::default(); cap];
+                let n = caller.data().board.wifi_scan_results(&mut aps);
+                let rec_size = std::mem::size_of::<WifiApRecord>() as u32;
+                for (i, ap) in aps.iter().take(n).enumerate() {
+                    write_guest_pod(&mut caller, out_ptr + (i as u32) * rec_size, ap);
+                }
+                n as u32
+            },
+        ))?;
+
+        wrap(linker.func_wrap(
+            "env",
             "esp_wifi_status",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
                 let val = caller.data().board.wifi_status();
                 write_guest_pod(&mut caller, out_ptr, &val);
+            },
+        ))?;
+
+        wrap(linker.func_wrap(
+            "env",
+            "esp_http_get",
+            |mut caller: Caller<'_, HostState>, url_ptr: u32, url_len: u32| -> u32 {
+                harvest_cycles_caller(&mut caller);
+                let url = String::from_utf8_lossy(&read_guest_bytes(&mut caller, url_ptr, url_len))
+                    .to_string();
+                caller.data_mut().board.http_get(&url)
+            },
+        ))?;
+
+        wrap(linker.func_wrap(
+            "env",
+            "esp_http_poll",
+            |mut caller: Caller<'_, HostState>,
+             req_id: u32,
+             buf_ptr: u32,
+             buf_len: u32,
+             res_ptr: u32| {
+                harvest_cycles_caller(&mut caller);
+                let cap = (buf_len as usize).min(32 * 1024);
+                let mut tmp = vec![0u8; cap];
+                let res = caller.data_mut().board.http_poll(req_id, &mut tmp);
+                let n = (res.body_len as usize).min(cap);
+                if n > 0 {
+                    write_guest_bytes(&mut caller, buf_ptr, &tmp[..n]);
+                }
+                write_guest_pod(&mut caller, res_ptr, &res);
             },
         ))?;
 

@@ -4,6 +4,7 @@
 //! share the exact same 1:1 hardware physics engine.
 
 pub mod display;
+pub mod http_bridge;
 pub mod imu;
 pub mod profiler;
 pub mod psram;
@@ -11,6 +12,7 @@ pub mod psram;
 use std::collections::VecDeque;
 
 use display::Co5300Display;
+use http_bridge::HostHttpBridge;
 use imu::Imu3dRig;
 use profiler::{CycleBreakdown, FrameMetrics, PerfReport};
 use psram::OctalPsram;
@@ -61,6 +63,9 @@ pub struct RadioSubsystem {
     pub wifi_ssid: String,
     pub wifi_status: WifiStatus,
     pub wifi_connect_timer_frames: u32,
+    pub wifi_scan_timer_frames: u32,
+    pub wifi_scan_aps: Vec<WifiApRecord>,
+    pub wifi_was_connected_before_scan: bool,
 
     pub ble_enabled: bool,
     pub ble_adv_name: String,
@@ -77,6 +82,9 @@ impl Default for RadioSubsystem {
             wifi_ssid: String::new(),
             wifi_status: WifiStatus::default(),
             wifi_connect_timer_frames: 0,
+            wifi_scan_timer_frames: 0,
+            wifi_scan_aps: Vec::new(),
+            wifi_was_connected_before_scan: false,
             ble_enabled: false,
             ble_adv_name: "Waveshare-1.75C".to_string(),
             ble_peer_connected: false,
@@ -99,6 +107,7 @@ pub struct VirtualBoard {
     pub psram: OctalPsram,
     pub imu: Imu3dRig,
     pub radio: RadioSubsystem,
+    pub http_bridge: HostHttpBridge,
 
     // Inputs & peripherals
     pub touch: TouchState,
@@ -136,6 +145,7 @@ impl VirtualBoard {
             psram: OctalPsram::new(),
             imu: Imu3dRig::default(),
             radio: RadioSubsystem::default(),
+            http_bridge: HostHttpBridge::default(),
             touch: TouchState::default(),
             buttons: ButtonState::default(),
             battery_pct: 86,
@@ -260,15 +270,33 @@ impl VirtualBoard {
             if self.frame_index % 15 == 7 {
                 radio_isr_cycles += 260_000; // ~1.08 ms real Wi-Fi RX burst jitter!
             }
+            if self.radio.wifi_scan_timer_frames > 0 {
+                self.radio.wifi_scan_timer_frames -= 1;
+                if self.radio.wifi_scan_timer_frames == 0 {
+                    self.radio.wifi_scan_aps = default_virtual_aps();
+                    if self.radio.wifi_connect_timer_frames == 0 {
+                        self.radio.wifi_status.state = if self.radio.wifi_was_connected_before_scan
+                        {
+                            WifiState::Connected
+                        } else {
+                            WifiState::Idle
+                        };
+                    }
+                    self.push_log(format!(
+                        "[WIFI] Scan complete: found {} APs (Host_Bridge_WiFi ready)",
+                        self.radio.wifi_scan_aps.len()
+                    ));
+                }
+            }
             if self.radio.wifi_connect_timer_frames > 0 {
                 self.radio.wifi_connect_timer_frames -= 1;
                 if self.radio.wifi_connect_timer_frames == 0 {
                     self.radio.wifi_status.state = WifiState::Connected;
-                    self.radio.wifi_status.rssi_dbm = -54;
+                    self.radio.wifi_status.rssi_dbm = -42;
                     self.radio.wifi_status.channel = 6;
                     self.radio.wifi_status.ip = [192, 168, 1, 175];
                     self.push_log(format!(
-                        "[WIFI] Connected to '{}' IP 192.168.1.175 (-54 dBm)",
+                        "[WIFI] Connected to '{}' IP 192.168.1.175 (Host Internet Bridge ACTIVE)",
                         self.radio.wifi_ssid
                     ));
                 }
@@ -527,16 +555,7 @@ impl BoardHal for VirtualBoard {
     fn rtc_read(&mut self) -> RtcDateTime {
         self.frame_i2c_us += I2C_RTC_US;
         self.advance_us(I2C_RTC_US);
-        let secs = self.rtc_base_epoch_sec + (self.virtual_time_us / 1_000_000.0) as u64;
-        let tod = secs % 86_400;
-        RtcDateTime {
-            year: 2026,
-            month: 12,
-            day: 5,
-            hour: (tod / 3600) as u8,
-            minute: ((tod % 3600) / 60) as u8,
-            second: (tod % 60) as u8,
-        }
+        read_host_local_rtc(self.rtc_base_epoch_sec, self.virtual_time_us)
     }
 
     fn buttons_read(&mut self) -> ButtonState {
@@ -568,12 +587,66 @@ impl BoardHal for VirtualBoard {
         }
         self.radio.wifi_ssid = ssid.to_string();
         self.radio.wifi_status.state = WifiState::Connecting;
-        self.radio.wifi_connect_timer_frames = 25;
+        self.radio.wifi_connect_timer_frames = 15;
         self.push_log(format!("[WIFI] Connecting to '{}'...", ssid));
+    }
+
+    fn wifi_disconnect(&mut self) {
+        self.radio.wifi_connect_timer_frames = 0;
+        self.radio.wifi_was_connected_before_scan = false;
+        self.radio.wifi_status.ip = [0, 0, 0, 0];
+        if self.radio.wifi_enabled {
+            self.radio.wifi_status.state = WifiState::Idle;
+        }
+        self.push_log("[WIFI] Disconnected");
+    }
+
+    fn wifi_scan_start(&mut self) {
+        if !self.radio.wifi_enabled {
+            self.wifi_set_enabled(true);
+        }
+        self.radio.wifi_was_connected_before_scan =
+            self.radio.wifi_status.state == WifiState::Connected;
+        self.radio.wifi_status.state = WifiState::Scanning;
+        self.radio.wifi_scan_timer_frames = 10;
+        self.push_log("[WIFI] Scanning 2.4 GHz channels...");
+    }
+
+    fn wifi_scan_results(&self, out: &mut [WifiApRecord]) -> usize {
+        let n = self.radio.wifi_scan_aps.len().min(out.len());
+        out[..n].copy_from_slice(&self.radio.wifi_scan_aps[..n]);
+        n
     }
 
     fn wifi_status(&self) -> WifiStatus {
         self.radio.wifi_status
+    }
+
+    fn http_get(&mut self, url: &str) -> u32 {
+        if self.radio.wifi_status.state != WifiState::Connected {
+            self.push_log("[HTTP] Error: Wi-Fi is not connected");
+            return 0;
+        }
+        let id = self.http_bridge.start_get(url);
+        if id != 0 {
+            self.radio.wifi_status.tx_packets = self.radio.wifi_status.tx_packets.saturating_add(1);
+            self.push_log(format!("[HTTP] GET {} -> req #{}", url, id));
+        }
+        id
+    }
+
+    fn http_poll(&mut self, req_id: u32, out_buf: &mut [u8]) -> HttpPollResult {
+        let res = self.http_bridge.poll(req_id, out_buf);
+        if res.state == HttpState::Done {
+            self.radio.wifi_status.rx_packets = self.radio.wifi_status.rx_packets.saturating_add(1);
+            self.push_log(format!(
+                "[HTTP] req #{} <- HTTP {} ({} B)",
+                req_id, res.http_code, res.body_len
+            ));
+        } else if res.state == HttpState::Error {
+            self.push_log(format!("[HTTP] req #{} failed", req_id));
+        }
+        res
     }
 
     fn ble_set_enabled(&mut self, enabled: bool) {
@@ -701,6 +774,78 @@ impl BoardHal for VirtualBoard {
 
     fn set_debug_label(&mut self, label: &str) {
         self.debug_label = label.to_string();
+    }
+}
+
+/// Virtual nearby 2.4 GHz networks discovered inside `espemu` (all bridge to host internet!).
+fn default_virtual_aps() -> Vec<WifiApRecord> {
+    let make = |name: &str, rssi_dbm: i8, channel: u8, auth_open: bool| -> WifiApRecord {
+        let mut ssid = [0u8; 32];
+        let b = name.as_bytes();
+        let n = b.len().min(32);
+        ssid[..n].copy_from_slice(&b[..n]);
+        WifiApRecord {
+            ssid,
+            ssid_len: n as u8,
+            rssi_dbm,
+            channel,
+            auth_open,
+        }
+    };
+    vec![
+        make("Host_Bridge_WiFi", -36, 1, true),
+        make("Home_2.4G", -52, 6, false),
+        make("WatchLab_IoT", -63, 11, false),
+        make("Cafe_Guest", -74, 6, true),
+    ]
+}
+
+/// Read the host OS's real local calendar clock for the virtual PCF85063 RTC chip.
+#[cfg(windows)]
+fn read_host_local_rtc(_fallback_epoch: u64, _virtual_time_us: f64) -> RtcDateTime {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin::default();
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    RtcDateTime {
+        year: st.year,
+        month: st.month as u8,
+        day: st.day as u8,
+        hour: st.hour as u8,
+        minute: st.minute as u8,
+        second: st.second as u8,
+    }
+}
+
+#[cfg(not(windows))]
+fn read_host_local_rtc(fallback_epoch: u64, virtual_time_us: f64) -> RtcDateTime {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_else(|_| fallback_epoch + (virtual_time_us / 1_000_000.0) as u64);
+    let tod = secs % 86_400;
+    RtcDateTime {
+        year: 2026,
+        month: 12,
+        day: 5,
+        hour: (tod / 3600) as u8,
+        minute: ((tod % 3600) / 60) as u8,
+        second: (tod % 60) as u8,
     }
 }
 
