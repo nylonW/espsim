@@ -1,9 +1,11 @@
 //! `wasmtime` Cranelift JIT runner wired to [`esp32s3_soc::VirtualBoard`].
 //!
-//! Executes any `#![no_std]` Rust OS compiled for `wasm32-unknown-unknown` with:
+//! Executes any `#![no_std]` Rust/C OS compiled for `wasm32-unknown-unknown` with:
 //! - Deterministic basic-block Xtensa LX7 @ 240 MHz cycle metering
 //! - Real-time mid-frame cycle harvesting on every HAL call (so `time_us`, DMA, and TE scanlines stay 100% locked!)
-//! - Hard 512 KB Internal SRAM tracking + 8 MB Octal PSRAM 32 KB DCache simulation
+//! - Hard 512 KB Internal SRAM enforcement via Wasmtime `StoreLimits` + 8 MB Octal PSRAM 32 KB DCache
+//! - Per-frame Wasmtime fuel limits to prevent runaway guest infinite loops from freezing the host
+//! - Safe, explicit little-endian ABI serialization (no uninitialized Rust struct padding reads)
 
 pub mod instrument;
 
@@ -16,13 +18,32 @@ use instrument::{
     GLOBAL_MEM, GLOBAL_MULDIV,
 };
 use wasmtime::{
-    Caller, Config, Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc,
+    Caller, Config, Engine, Global, Instance, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, TypedFunc,
 };
-use waveshare_175c_hal::types::{ColorMode, MemoryRegion, WifiApRecord};
+use waveshare_175c_hal::hw::{FRAMEBUFFER_RGB888_BYTES, INTERNAL_SRAM_BYTES, PSRAM_BYTES};
+use waveshare_175c_hal::types::{
+    BleStatus, ButtonState, ColorMode, HttpPollResult, ImuSample, MemoryRegion, PmicStatus,
+    RtcDateTime, TouchState, WifiApRecord, WifiStatus,
+};
 use waveshare_175c_hal::BoardHal;
+
+/// Maximum input WASM binary size accepted (16 MiB).
+pub const MAX_WASM_MODULE_BYTES: usize = 16 * 1024 * 1024;
+/// Generous Wasmtime fuel budget per `os_init()` call (prevents infinite loops at boot).
+const INIT_FUEL_BUDGET: u64 = 120_000_000;
+/// Generous Wasmtime fuel budget per `os_frame()` call (allows heavy stress scenes while stopping hangs).
+const FRAME_FUEL_BUDGET: u64 = 60_000_000;
+/// Maximum single guest-to-host string/log/URL slice length.
+const MAX_CONTROL_STR_BYTES: usize = 4096;
+/// Maximum single BLE RX/TX chunk size.
+const MAX_BLE_CHUNK_BYTES: usize = 1024;
+/// Maximum single HTTP response buffer read into guest memory.
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024;
 
 struct HostState {
     board: VirtualBoard,
+    limits: StoreLimits,
     // Cached handles to the 6 injected cycle globals & guest memory for fast mid-frame sync
     g_alu: Option<Global>,
     g_muldiv: Option<Global>,
@@ -44,16 +65,34 @@ pub struct WasmGuestRunner {
 
 impl WasmGuestRunner {
     pub fn from_file(path: &Path, board: VirtualBoard) -> Result<Self, String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("Failed to stat WASM file '{}': {e}", path.display()))?;
+        if meta.len() as usize > MAX_WASM_MODULE_BYTES {
+            return Err(format!(
+                "WASM file '{}' exceeds {} MiB limit",
+                path.display(),
+                MAX_WASM_MODULE_BYTES / (1024 * 1024)
+            ));
+        }
         let raw = std::fs::read(path)
             .map_err(|e| format!("Failed to read WASM file '{}': {e}", path.display()))?;
         Self::from_bytes(&raw, board)
     }
 
     pub fn from_bytes(raw_wasm: &[u8], board: VirtualBoard) -> Result<Self, String> {
+        if raw_wasm.len() > MAX_WASM_MODULE_BYTES {
+            return Err(format!(
+                "WASM module size ({} B) exceeds {} MiB limit",
+                raw_wasm.len(),
+                MAX_WASM_MODULE_BYTES / (1024 * 1024)
+            ));
+        }
+
         let instrumented = instrument_wasm_with_xtensa_cycles(raw_wasm)?;
 
         let mut config = Config::new();
         config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(|e| format!("Wasmtime engine error: {e}"))?;
         let module =
             Module::new(&engine, &instrumented).map_err(|e| format!("WASM compile error: {e}"))?;
@@ -61,10 +100,20 @@ impl WasmGuestRunner {
         let mut linker: Linker<HostState> = Linker::new(&engine);
         Self::register_hal_imports(&mut linker)?;
 
+        // Enforce the real ESP32-S3 512 KB Internal SRAM cap on guest linear memory!
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(INTERNAL_SRAM_BYTES)
+            .memories(1)
+            .tables(4)
+            .table_elements(2048)
+            .instances(1)
+            .build();
+
         let mut store = Store::new(
             &engine,
             HostState {
                 board,
+                limits,
                 g_alu: None,
                 g_muldiv: None,
                 g_fpu32: None,
@@ -74,6 +123,10 @@ impl WasmGuestRunner {
                 memory: None,
             },
         );
+        store.limiter(|st| &mut st.limits);
+        store
+            .set_fuel(INIT_FUEL_BUDGET)
+            .map_err(|e| format!("WASM fuel setup error: {e}"))?;
 
         let instance = linker
             .instantiate(&mut store, &module)
@@ -132,6 +185,9 @@ impl WasmGuestRunner {
         if self.initialized {
             return Ok(());
         }
+        self.store
+            .set_fuel(INIT_FUEL_BUDGET)
+            .map_err(|e| format!("WASM fuel reset error: {e}"))?;
         self.os_init
             .call(&mut self.store, ())
             .map_err(|e| format!("WASM os_init trapped: {e}"))?;
@@ -145,6 +201,9 @@ impl WasmGuestRunner {
         if !self.initialized {
             self.init()?;
         }
+        self.store
+            .set_fuel(FRAME_FUEL_BUDGET)
+            .map_err(|e| format!("WASM fuel reset error: {e}"))?;
         self.store.data_mut().board.begin_frame();
         self.os_frame
             .call(&mut self.store, ())
@@ -219,7 +278,11 @@ impl WasmGuestRunner {
              src_region: u32,
              async_dma: u32| {
                 harvest_cycles_caller(&mut caller);
-                let bytes = read_guest_bytes(&mut caller, ptr, len);
+                let Some(bytes) =
+                    read_guest_bytes_checked(&mut caller, ptr, len, FRAMEBUFFER_RGB888_BYTES)
+                else {
+                    return;
+                };
                 let region = if src_region == MemoryRegion::Psram as u32 {
                     MemoryRegion::Psram
                 } else {
@@ -291,8 +354,12 @@ impl WasmGuestRunner {
             "esp_touch_read",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, TOUCH_STATE_SIZE) {
+                    return;
+                }
                 let val = caller.data_mut().board.touch_read();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_touch_state(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -301,8 +368,12 @@ impl WasmGuestRunner {
             "esp_imu_read",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, IMU_SAMPLE_SIZE) {
+                    return;
+                }
                 let val = caller.data_mut().board.imu_read();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_imu_sample(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -311,8 +382,12 @@ impl WasmGuestRunner {
             "esp_pmic_read",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, PMIC_STATUS_SIZE) {
+                    return;
+                }
                 let val = caller.data_mut().board.pmic_read();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_pmic_status(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -321,8 +396,12 @@ impl WasmGuestRunner {
             "esp_rtc_read",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, RTC_DATETIME_SIZE) {
+                    return;
+                }
                 let val = caller.data_mut().board.rtc_read();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_rtc_datetime(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -331,8 +410,12 @@ impl WasmGuestRunner {
             "esp_buttons_read",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, BUTTON_STATE_SIZE) {
+                    return;
+                }
                 let val = caller.data_mut().board.buttons_read();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_button_state(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -354,12 +437,16 @@ impl WasmGuestRunner {
              pass_ptr: u32,
              pass_len: u32| {
                 harvest_cycles_caller(&mut caller);
-                let ssid =
-                    String::from_utf8_lossy(&read_guest_bytes(&mut caller, ssid_ptr, ssid_len))
-                        .to_string();
-                let pass =
-                    String::from_utf8_lossy(&read_guest_bytes(&mut caller, pass_ptr, pass_len))
-                        .to_string();
+                let Some(ssid_raw) = read_guest_bytes_checked(&mut caller, ssid_ptr, ssid_len, 128)
+                else {
+                    return;
+                };
+                let Some(pass_raw) = read_guest_bytes_checked(&mut caller, pass_ptr, pass_len, 128)
+                else {
+                    return;
+                };
+                let ssid = String::from_utf8_lossy(&ssid_raw).to_string();
+                let pass = String::from_utf8_lossy(&pass_raw).to_string();
                 caller.data_mut().board.wifi_connect(&ssid, &pass);
             },
         ))?;
@@ -388,11 +475,18 @@ impl WasmGuestRunner {
             |mut caller: Caller<'_, HostState>, out_ptr: u32, max_count: u32| -> u32 {
                 harvest_cycles_caller(&mut caller);
                 let cap = (max_count as usize).min(16);
+                let total_bytes = cap * WIFI_AP_RECORD_SIZE;
+                if cap == 0 || !guest_range_valid(&caller, out_ptr, total_bytes) {
+                    return 0;
+                }
                 let mut aps = vec![WifiApRecord::default(); cap];
                 let n = caller.data().board.wifi_scan_results(&mut aps);
-                let rec_size = std::mem::size_of::<WifiApRecord>() as u32;
                 for (i, ap) in aps.iter().take(n).enumerate() {
-                    write_guest_pod(&mut caller, out_ptr + (i as u32) * rec_size, ap);
+                    let buf = encode_wifi_ap_record(ap);
+                    let offset = out_ptr.saturating_add((i * WIFI_AP_RECORD_SIZE) as u32);
+                    if !write_guest_bytes_checked(&mut caller, offset, &buf) {
+                        return i as u32;
+                    }
                 }
                 n as u32
             },
@@ -403,8 +497,12 @@ impl WasmGuestRunner {
             "esp_wifi_status",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, WIFI_STATUS_SIZE) {
+                    return;
+                }
                 let val = caller.data().board.wifi_status();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_wifi_status(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -413,8 +511,12 @@ impl WasmGuestRunner {
             "esp_http_get",
             |mut caller: Caller<'_, HostState>, url_ptr: u32, url_len: u32| -> u32 {
                 harvest_cycles_caller(&mut caller);
-                let url = String::from_utf8_lossy(&read_guest_bytes(&mut caller, url_ptr, url_len))
-                    .to_string();
+                let Some(url_raw) =
+                    read_guest_bytes_checked(&mut caller, url_ptr, url_len, MAX_CONTROL_STR_BYTES)
+                else {
+                    return 0;
+                };
+                let url = String::from_utf8_lossy(&url_raw).to_string();
                 caller.data_mut().board.http_get(&url)
             },
         ))?;
@@ -428,14 +530,18 @@ impl WasmGuestRunner {
              buf_len: u32,
              res_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
-                let cap = (buf_len as usize).min(32 * 1024);
+                if !guest_range_valid(&caller, res_ptr, HTTP_POLL_RESULT_SIZE) {
+                    return;
+                }
+                let cap = clamped_guest_len(&caller, buf_ptr, buf_len, MAX_HTTP_BODY_BYTES);
                 let mut tmp = vec![0u8; cap];
                 let res = caller.data_mut().board.http_poll(req_id, &mut tmp);
                 let n = (res.body_len as usize).min(cap);
                 if n > 0 {
-                    write_guest_bytes(&mut caller, buf_ptr, &tmp[..n]);
+                    let _ = write_guest_bytes_checked(&mut caller, buf_ptr, &tmp[..n]);
                 }
-                write_guest_pod(&mut caller, res_ptr, &res);
+                let encoded = encode_http_poll_result(&res);
+                let _ = write_guest_bytes_checked(&mut caller, res_ptr, &encoded);
             },
         ))?;
 
@@ -453,9 +559,11 @@ impl WasmGuestRunner {
             "esp_ble_set_advertising",
             |mut caller: Caller<'_, HostState>, adv: u32, name_ptr: u32, name_len: u32| {
                 harvest_cycles_caller(&mut caller);
-                let name =
-                    String::from_utf8_lossy(&read_guest_bytes(&mut caller, name_ptr, name_len))
-                        .to_string();
+                let Some(name_raw) = read_guest_bytes_checked(&mut caller, name_ptr, name_len, 128)
+                else {
+                    return;
+                };
+                let name = String::from_utf8_lossy(&name_raw).to_string();
                 caller.data_mut().board.ble_set_advertising(adv != 0, &name);
             },
         ))?;
@@ -465,8 +573,12 @@ impl WasmGuestRunner {
             "esp_ble_status",
             |mut caller: Caller<'_, HostState>, out_ptr: u32| {
                 harvest_cycles_caller(&mut caller);
+                if !guest_range_valid(&caller, out_ptr, BLE_STATUS_SIZE) {
+                    return;
+                }
                 let val = caller.data().board.ble_status();
-                write_guest_pod(&mut caller, out_ptr, &val);
+                let buf = encode_ble_status(&val);
+                let _ = write_guest_bytes_checked(&mut caller, out_ptr, &buf);
             },
         ))?;
 
@@ -475,7 +587,11 @@ impl WasmGuestRunner {
             "esp_ble_notify",
             |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> u32 {
                 harvest_cycles_caller(&mut caller);
-                let bytes = read_guest_bytes(&mut caller, ptr, len);
+                let Some(bytes) =
+                    read_guest_bytes_checked(&mut caller, ptr, len, MAX_BLE_CHUNK_BYTES)
+                else {
+                    return 0;
+                };
                 caller.data_mut().board.ble_notify(&bytes) as u32
             },
         ))?;
@@ -485,10 +601,14 @@ impl WasmGuestRunner {
             "esp_ble_poll_rx",
             |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> u32 {
                 harvest_cycles_caller(&mut caller);
-                let mut buf = vec![0u8; len as usize];
+                let cap = clamped_guest_len(&caller, ptr, len, MAX_BLE_CHUNK_BYTES);
+                if cap == 0 {
+                    return 0;
+                }
+                let mut buf = vec![0u8; cap];
                 let n = caller.data_mut().board.ble_poll_rx(&mut buf);
-                if n > 0 {
-                    write_guest_bytes(&mut caller, ptr, &buf[..n]);
+                if n > 0 && !write_guest_bytes_checked(&mut caller, ptr, &buf[..n]) {
+                    return 0;
                 }
                 n as u32
             },
@@ -538,9 +658,15 @@ impl WasmGuestRunner {
             "esp_psram_read_slice",
             |mut caller: Caller<'_, HostState>, addr: u32, dst_ptr: u32, len: u32| {
                 harvest_cycles_caller(&mut caller);
-                let mut tmp = vec![0u8; len as usize];
+                let max_psram = PSRAM_BYTES.saturating_sub(addr as usize);
+                let max_copy = max_psram.min(INTERNAL_SRAM_BYTES);
+                let cap = clamped_guest_len(&caller, dst_ptr, len, max_copy);
+                if cap == 0 || cap != len as usize {
+                    return;
+                }
+                let mut tmp = vec![0u8; cap];
                 caller.data_mut().board.psram_read_slice(addr, &mut tmp);
-                write_guest_bytes(&mut caller, dst_ptr, &tmp);
+                let _ = write_guest_bytes_checked(&mut caller, dst_ptr, &tmp);
             },
         ))?;
 
@@ -549,7 +675,12 @@ impl WasmGuestRunner {
             "esp_psram_write_slice",
             |mut caller: Caller<'_, HostState>, addr: u32, src_ptr: u32, len: u32| {
                 harvest_cycles_caller(&mut caller);
-                let bytes = read_guest_bytes(&mut caller, src_ptr, len);
+                let max_psram = PSRAM_BYTES.saturating_sub(addr as usize);
+                let max_copy = max_psram.min(INTERNAL_SRAM_BYTES);
+                let Some(bytes) = read_guest_bytes_checked(&mut caller, src_ptr, len, max_copy)
+                else {
+                    return;
+                };
                 caller.data_mut().board.psram_write_slice(addr, &bytes);
             },
         ))?;
@@ -584,7 +715,11 @@ impl WasmGuestRunner {
             "env",
             "esp_log_str",
             |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| {
-                let bytes = read_guest_bytes(&mut caller, ptr, len);
+                let Some(bytes) =
+                    read_guest_bytes_checked(&mut caller, ptr, len, MAX_CONTROL_STR_BYTES)
+                else {
+                    return;
+                };
                 let s = String::from_utf8_lossy(&bytes).to_string();
                 caller.data_mut().board.log_str(&s);
             },
@@ -594,7 +729,9 @@ impl WasmGuestRunner {
             "env",
             "esp_set_debug_label",
             |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| {
-                let bytes = read_guest_bytes(&mut caller, ptr, len);
+                let Some(bytes) = read_guest_bytes_checked(&mut caller, ptr, len, 256) else {
+                    return;
+                };
                 let s = String::from_utf8_lossy(&bytes).to_string();
                 caller.data_mut().board.set_debug_label(&s);
             },
@@ -674,35 +811,220 @@ fn harvest_cycles_store(store: &mut Store<HostState>) {
     }
 }
 
-fn read_guest_bytes(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> Vec<u8> {
+// ── Checked guest memory access helpers ─────────────────────────────────────────────────────────
+
+fn guest_range_valid(caller: &Caller<'_, HostState>, ptr: u32, len: usize) -> bool {
     let Some(mem) = caller.data().memory else {
-        return Vec::new();
+        return false;
     };
-    let data = mem.data(&*caller);
-    let start = ptr as usize;
-    let end = start.saturating_add(len as usize).min(data.len());
-    if start < end {
-        data[start..end].to_vec()
-    } else {
-        Vec::new()
-    }
+    let data_len = mem.data_size(caller);
+    let Some(end) = (ptr as usize).checked_add(len) else {
+        return false;
+    };
+    end <= data_len
 }
 
-fn write_guest_bytes(caller: &mut Caller<'_, HostState>, ptr: u32, src: &[u8]) {
+fn clamped_guest_len(
+    caller: &Caller<'_, HostState>,
+    ptr: u32,
+    requested: u32,
+    max_cap: usize,
+) -> usize {
     let Some(mem) = caller.data().memory else {
-        return;
+        return 0;
+    };
+    let data_len = mem.data_size(caller);
+    let start = ptr as usize;
+    if start > data_len {
+        return 0;
+    }
+    (requested as usize).min(max_cap).min(data_len - start)
+}
+
+fn read_guest_bytes_checked(
+    caller: &mut Caller<'_, HostState>,
+    ptr: u32,
+    len: u32,
+    max_cap: usize,
+) -> Option<Vec<u8>> {
+    let len_usize = len as usize;
+    if len_usize > max_cap {
+        return None;
+    }
+    let mem = caller.data().memory?;
+    let data = mem.data(&*caller);
+    let start = ptr as usize;
+    let end = start.checked_add(len_usize)?;
+    if end > data.len() {
+        return None;
+    }
+    Some(data[start..end].to_vec())
+}
+
+fn write_guest_bytes_checked(caller: &mut Caller<'_, HostState>, ptr: u32, src: &[u8]) -> bool {
+    let Some(mem) = caller.data().memory else {
+        return false;
     };
     let data = mem.data_mut(&mut *caller);
     let start = ptr as usize;
-    let end = start.saturating_add(src.len()).min(data.len());
-    if start < end {
-        data[start..end].copy_from_slice(&src[..end - start]);
+    let Some(end) = start.checked_add(src.len()) else {
+        return false;
+    };
+    if end > data.len() {
+        return false;
     }
+    data[start..end].copy_from_slice(src);
+    true
 }
 
-fn write_guest_pod<T: Copy>(caller: &mut Caller<'_, HostState>, ptr: u32, val: &T) {
-    let bytes = unsafe {
-        std::slice::from_raw_parts(val as *const T as *const u8, std::mem::size_of::<T>())
-    };
-    write_guest_bytes(caller, ptr, bytes);
+// ── Explicit little-endian #[repr(C)] ABI serializers (zero unsafe, zero uninit padding) ───────
+
+const TOUCH_STATE_SIZE: usize = 14;
+const IMU_SAMPLE_SIZE: usize = 28;
+const PMIC_STATUS_SIZE: usize = 8;
+const RTC_DATETIME_SIZE: usize = 8;
+const BUTTON_STATE_SIZE: usize = 4;
+const WIFI_STATUS_SIZE: usize = 16;
+const WIFI_AP_RECORD_SIZE: usize = 36;
+const HTTP_POLL_RESULT_SIZE: usize = 8;
+const BLE_STATUS_SIZE: usize = 6;
+
+fn encode_touch_state(v: &TouchState) -> [u8; TOUCH_STATE_SIZE] {
+    let mut b = [0u8; TOUCH_STATE_SIZE];
+    b[0] = v.count;
+    for (i, pt) in v.points.iter().enumerate() {
+        let base = 2 + i * 6;
+        b[base] = pt.active as u8;
+        b[base + 1] = pt.id;
+        b[base + 2..base + 4].copy_from_slice(&pt.x.to_le_bytes());
+        b[base + 4..base + 6].copy_from_slice(&pt.y.to_le_bytes());
+    }
+    b
+}
+
+fn encode_imu_sample(v: &ImuSample) -> [u8; IMU_SAMPLE_SIZE] {
+    let mut b = [0u8; IMU_SAMPLE_SIZE];
+    b[0..4].copy_from_slice(&v.ax.to_le_bytes());
+    b[4..8].copy_from_slice(&v.ay.to_le_bytes());
+    b[8..12].copy_from_slice(&v.az.to_le_bytes());
+    b[12..16].copy_from_slice(&v.gx.to_le_bytes());
+    b[16..20].copy_from_slice(&v.gy.to_le_bytes());
+    b[20..24].copy_from_slice(&v.gz.to_le_bytes());
+    b[24..28].copy_from_slice(&v.temp_c.to_le_bytes());
+    b
+}
+
+fn encode_pmic_status(v: &PmicStatus) -> [u8; PMIC_STATUS_SIZE] {
+    let mut b = [0u8; PMIC_STATUS_SIZE];
+    b[0..2].copy_from_slice(&v.battery_mv.to_le_bytes());
+    b[2] = v.battery_pct;
+    b[3] = v.charging as u8;
+    b[4] = v.vbus_present as u8;
+    b[6..8].copy_from_slice(&v.power_mw.to_le_bytes());
+    b
+}
+
+fn encode_rtc_datetime(v: &RtcDateTime) -> [u8; RTC_DATETIME_SIZE] {
+    let mut b = [0u8; RTC_DATETIME_SIZE];
+    b[0..2].copy_from_slice(&v.year.to_le_bytes());
+    b[2] = v.month;
+    b[3] = v.day;
+    b[4] = v.hour;
+    b[5] = v.minute;
+    b[6] = v.second;
+    b
+}
+
+fn encode_button_state(v: &ButtonState) -> [u8; BUTTON_STATE_SIZE] {
+    [
+        v.boot_pressed as u8,
+        v.pwr_pressed as u8,
+        v.boot_just_pressed as u8,
+        v.pwr_just_pressed as u8,
+    ]
+}
+
+fn encode_wifi_status(v: &WifiStatus) -> [u8; WIFI_STATUS_SIZE] {
+    let mut b = [0u8; WIFI_STATUS_SIZE];
+    b[0] = v.state as u8;
+    b[1] = v.rssi_dbm as u8;
+    b[2] = v.channel;
+    b[3..7].copy_from_slice(&v.ip);
+    b[8..12].copy_from_slice(&v.tx_packets.to_le_bytes());
+    b[12..16].copy_from_slice(&v.rx_packets.to_le_bytes());
+    b
+}
+
+fn encode_wifi_ap_record(v: &WifiApRecord) -> [u8; WIFI_AP_RECORD_SIZE] {
+    let mut b = [0u8; WIFI_AP_RECORD_SIZE];
+    b[0..32].copy_from_slice(&v.ssid);
+    b[32] = v.ssid_len;
+    b[33] = v.rssi_dbm as u8;
+    b[34] = v.channel;
+    b[35] = v.auth_open as u8;
+    b
+}
+
+fn encode_http_poll_result(v: &HttpPollResult) -> [u8; HTTP_POLL_RESULT_SIZE] {
+    let mut b = [0u8; HTTP_POLL_RESULT_SIZE];
+    b[0] = v.state as u8;
+    b[2..4].copy_from_slice(&v.http_code.to_le_bytes());
+    b[4..8].copy_from_slice(&v.body_len.to_le_bytes());
+    b
+}
+
+fn encode_ble_status(v: &BleStatus) -> [u8; BLE_STATUS_SIZE] {
+    let mut b = [0u8; BLE_STATUS_SIZE];
+    b[0] = v.state as u8;
+    b[1] = v.rssi_dbm as u8;
+    b[2..4].copy_from_slice(&v.mtu.to_le_bytes());
+    b[4..6].copy_from_slice(&v.rx_pending.to_le_bytes());
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+    use waveshare_175c_hal::types::TouchPoint;
+
+    #[test]
+    fn abi_serializer_layouts_match_repr_c() {
+        assert_eq!(size_of::<TouchPoint>(), 6);
+        assert_eq!(size_of::<TouchState>(), TOUCH_STATE_SIZE);
+        assert_eq!(offset_of!(TouchState, points), 2);
+
+        assert_eq!(size_of::<ImuSample>(), IMU_SAMPLE_SIZE);
+        assert_eq!(offset_of!(ImuSample, temp_c), 24);
+
+        assert_eq!(size_of::<PmicStatus>(), PMIC_STATUS_SIZE);
+        assert_eq!(offset_of!(PmicStatus, power_mw), 6);
+
+        assert_eq!(size_of::<RtcDateTime>(), RTC_DATETIME_SIZE);
+        assert_eq!(offset_of!(RtcDateTime, second), 6);
+
+        assert_eq!(size_of::<ButtonState>(), BUTTON_STATE_SIZE);
+
+        assert_eq!(size_of::<WifiStatus>(), WIFI_STATUS_SIZE);
+        assert_eq!(offset_of!(WifiStatus, ip), 3);
+        assert_eq!(offset_of!(WifiStatus, tx_packets), 8);
+        assert_eq!(offset_of!(WifiStatus, rx_packets), 12);
+
+        assert_eq!(size_of::<WifiApRecord>(), WIFI_AP_RECORD_SIZE);
+        assert_eq!(offset_of!(WifiApRecord, auth_open), 35);
+
+        assert_eq!(size_of::<HttpPollResult>(), HTTP_POLL_RESULT_SIZE);
+        assert_eq!(offset_of!(HttpPollResult, http_code), 2);
+        assert_eq!(offset_of!(HttpPollResult, body_len), 4);
+
+        assert_eq!(size_of::<BleStatus>(), BLE_STATUS_SIZE);
+        assert_eq!(offset_of!(BleStatus, mtu), 2);
+        assert_eq!(offset_of!(BleStatus, rx_pending), 4);
+    }
+
+    #[test]
+    fn rejects_invalid_wasm_before_rewriting() {
+        let err = instrument_wasm_with_xtensa_cycles(b"not valid wasm").unwrap_err();
+        assert!(err.contains("Invalid WASM module"), "unexpected err: {err}");
+    }
 }

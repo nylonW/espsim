@@ -77,10 +77,10 @@ fn add_operator_cost(op: &Operator, cost: &mut BlockCost) {
         Operator::Br { .. } | Operator::BrIf { .. } | Operator::BrTable { .. } => {
             cost.branch += 2;
         }
-        Operator::Call { .. } => {
+        Operator::Call { .. } | Operator::ReturnCall { .. } => {
             cost.branch += 5;
         }
-        Operator::CallIndirect { .. } => {
+        Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => {
             cost.branch += 7;
         }
         Operator::Return => {
@@ -292,6 +292,8 @@ fn is_block_boundary(op: &Operator) -> bool {
             | Operator::Return
             | Operator::Call { .. }
             | Operator::CallIndirect { .. }
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallIndirect { .. }
             | Operator::Unreachable
     )
 }
@@ -299,6 +301,11 @@ fn is_block_boundary(op: &Operator) -> bool {
 /// Instrument a compiled `wasm32-unknown-unknown` binary with deterministic Xtensa LX7
 /// cycle accounting globals.
 pub fn instrument_wasm_with_xtensa_cycles(input: &[u8]) -> Result<Vec<u8>, String> {
+    // Validate untrusted input WASM bytecode before rewriting.
+    wasmparser::Validator::new()
+        .validate_all(input)
+        .map_err(|e| format!("Invalid WASM module: {e}"))?;
+
     // Pass 1: count imported + defined globals so we know the exact indices of our 6 new globals,
     // and check if Global / Export sections exist.
     let mut num_imported_globals: u32 = 0;
