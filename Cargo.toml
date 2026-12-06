@@ -6,6 +6,7 @@ members = [
     "crates/esp32s3-wasm-vm",
     "crates/os-starter",
     "crates/espsim",
+    "crates/espsim-android",
 ]
 
 [workspace.package]

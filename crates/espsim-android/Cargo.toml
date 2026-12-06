@@ -1,0 +1,16 @@
+[package]
+name = "espsim-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JNI native library bridging the 1:1 ESP32-S3-Touch-AMOLED-1.75C simulator to Android"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+waveshare-175c-hal = { path = "../waveshare-175c-hal" }
+esp32s3-soc = { path = "../esp32s3-soc" }
+esp32s3-wasm-vm = { path = "../esp32s3-wasm-vm" }
+os-starter = { path = "../os-starter", features = ["std"] }
+jni = "0.21"

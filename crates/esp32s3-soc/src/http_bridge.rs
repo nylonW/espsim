@@ -7,19 +7,25 @@
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use waveshare_175c_hal::types::{HttpPollResult, HttpState};
 
-struct HttpCompleted {
-    ok: bool,
-    http_code: u16,
-    body: Vec<u8>,
+/// Result of a completed host HTTP/HTTPS GET request.
+pub struct HttpCompleted {
+    pub ok: bool,
+    pub http_code: u16,
+    pub body: Vec<u8>,
 }
+
+/// Optional custom host HTTP/HTTPS fetcher (e.g. Android `HttpURLConnection` via JNI).
+pub type HttpFetcher = Arc<dyn Fn(&str) -> HttpCompleted + Send + Sync>;
 
 /// Manages concurrent non-blocking host HTTP/HTTPS requests for the virtual ESP32-S3.
 pub struct HostHttpBridge {
     next_id: u32,
     pending: HashMap<u32, Receiver<HttpCompleted>>,
+    custom_fetcher: Option<HttpFetcher>,
 }
 
 impl Default for HostHttpBridge {
@@ -27,11 +33,17 @@ impl Default for HostHttpBridge {
         Self {
             next_id: 1,
             pending: HashMap::new(),
+            custom_fetcher: None,
         }
     }
 }
 
 impl HostHttpBridge {
+    /// Install a custom platform HTTP/HTTPS fetcher (overrides the default `curl` CLI fallback).
+    pub fn set_custom_fetcher(&mut self, fetcher: Option<HttpFetcher>) {
+        self.custom_fetcher = fetcher;
+    }
+
     /// Start an asynchronous HTTP/HTTPS GET on a background thread.
     /// Returns a non-zero `req_id`, or `0` if the URL scheme is invalid.
     pub fn start_get(&mut self, url: &str) -> u32 {
@@ -42,10 +54,14 @@ impl HostHttpBridge {
         self.next_id = self.next_id.wrapping_add(1).max(1);
 
         let url_owned = url.to_string();
+        let fetcher = self.custom_fetcher.clone();
         let (tx, rx) = mpsc::channel::<HttpCompleted>();
 
         std::thread::spawn(move || {
-            let res = fetch_via_host_curl(&url_owned);
+            let res = match fetcher {
+                Some(f) => f(&url_owned),
+                None => fetch_via_host_curl(&url_owned),
+            };
             let _ = tx.send(res);
         });
 

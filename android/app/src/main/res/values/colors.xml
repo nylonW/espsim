@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_oled">#000000</color>
+    <color name="bg_surface">#11161F</color>
+    <color name="bg_card">#171D29</color>
+    <color name="bg_btn">#202838</color>
+    <color name="bg_btn_active">#254473</color>
+    <color name="stroke_subtle">#2A3346</color>
+    <color name="text_primary">#F3F7FF</color>
+    <color name="text_secondary">#99A6BE</color>
+    <color name="accent_blue">#4F8BFF</color>
+    <color name="accent_mint">#34D399</color>
+    <color name="accent_amber">#FBBF24</color>
+    <color name="accent_coral">#FB7185</color>
+    <color name="accent_cyan">#38BDF8</color>
+</resources>

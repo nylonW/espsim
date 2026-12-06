@@ -14,3 +14,10 @@ desktop.ini
 *.swp
 *.swo
 *~
+
+# Android build artifacts & generated JNI/WASM bundles
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/app/src/main/assets/os/*.wasm

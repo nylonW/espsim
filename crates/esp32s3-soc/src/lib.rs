@@ -116,6 +116,8 @@ pub struct VirtualBoard {
     pub charging: bool,
     pub vbus_present: bool,
     pub rtc_base_epoch_sec: u64,
+    /// Optional local timezone offset from UTC in seconds (used on Unix/Android hosts).
+    pub rtc_utc_offset_sec: i32,
 
     // Virtual ESP32-S3 240 MHz clock & frame tracking
     pub virtual_time_us: f64,
@@ -152,6 +154,7 @@ impl VirtualBoard {
             charging: true,
             vbus_present: true,
             rtc_base_epoch_sec: 1_796_490_000, // 2026-12-05 17:00:00 UTC
+            rtc_utc_offset_sec: 0,
             virtual_time_us: 0.0,
             frame_index: 0,
             frame_start_us: 0.0,
@@ -555,7 +558,11 @@ impl BoardHal for VirtualBoard {
     fn rtc_read(&mut self) -> RtcDateTime {
         self.frame_i2c_us += I2C_RTC_US;
         self.advance_us(I2C_RTC_US);
-        read_host_local_rtc(self.rtc_base_epoch_sec, self.virtual_time_us)
+        read_host_local_rtc(
+            self.rtc_base_epoch_sec,
+            self.rtc_utc_offset_sec,
+            self.virtual_time_us,
+        )
     }
 
     fn buttons_read(&mut self) -> ButtonState {
@@ -802,7 +809,11 @@ fn default_virtual_aps() -> Vec<WifiApRecord> {
 
 /// Read the host OS's real local calendar clock for the virtual PCF85063 RTC chip.
 #[cfg(windows)]
-fn read_host_local_rtc(_fallback_epoch: u64, _virtual_time_us: f64) -> RtcDateTime {
+fn read_host_local_rtc(
+    _fallback_epoch: u64,
+    _utc_offset_sec: i32,
+    _virtual_time_us: f64,
+) -> RtcDateTime {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTimeWin {
@@ -833,16 +844,35 @@ fn read_host_local_rtc(_fallback_epoch: u64, _virtual_time_us: f64) -> RtcDateTi
 }
 
 #[cfg(not(windows))]
-fn read_host_local_rtc(fallback_epoch: u64, virtual_time_us: f64) -> RtcDateTime {
-    let secs = std::time::SystemTime::now()
+fn read_host_local_rtc(
+    fallback_epoch: u64,
+    utc_offset_sec: i32,
+    virtual_time_us: f64,
+) -> RtcDateTime {
+    let utc_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_else(|_| fallback_epoch + (virtual_time_us / 1_000_000.0) as u64);
-    let tod = secs % 86_400;
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(|_| (fallback_epoch as i64) + (virtual_time_us / 1_000_000.0) as i64);
+    let local_secs = utc_secs + (utc_offset_sec as i64);
+    let days = local_secs.div_euclid(86_400);
+    let tod = local_secs.rem_euclid(86_400) as u64;
+
+    // Civil date from Unix days (Howard Hinnant's proleptic Gregorian algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = (y + if m <= 2 { 1 } else { 0 }) as u16;
+
     RtcDateTime {
-        year: 2026,
-        month: 12,
-        day: 5,
+        year,
+        month: m as u8,
+        day: d as u8,
         hour: (tod / 3600) as u8,
         minute: ((tod % 3600) / 60) as u8,
         second: (tod % 60) as u8,
@@ -938,5 +968,38 @@ mod tests {
         let tilted = rig.sample();
         assert!((tilted.ay - 1.0).abs() < 1e-4);
         assert!(tilted.az.abs() < 1e-4);
+    }
+
+    #[test]
+    fn imu_external_hardware_sensor_override() {
+        let mut rig = Imu3dRig::default();
+        assert!(!rig.is_external_active());
+
+        // Simulate Android phone tilted 45 deg right and 30 deg forward with live gyro
+        let ext = ImuSample {
+            ax: -std::f32::consts::FRAC_1_SQRT_2,
+            ay: 0.3535,
+            az: 0.6124,
+            gx: 12.5,
+            gy: -8.0,
+            gz: 42.0,
+            temp_c: 29.5,
+        };
+        rig.set_external_sample(ext);
+        assert!(rig.is_external_active());
+        assert!((rig.roll_deg - 45.0).abs() < 0.5);
+        assert!((rig.pitch_deg - 30.0).abs() < 0.5);
+
+        let sampled = rig.sample();
+        assert!((sampled.ax - ext.ax).abs() < 1e-4);
+        assert!((sampled.ay - ext.ay).abs() < 1e-4);
+        assert!((sampled.az - ext.az).abs() < 1e-4);
+        assert!((sampled.gz - 42.0).abs() < 1e-4);
+
+        // Clearing returns cleanly to virtual 3D rig
+        rig.clear_external_sample();
+        assert!(!rig.is_external_active());
+        rig.reset_flat();
+        assert!((rig.sample().az - 1.0).abs() < 1e-4);
     }
 }

@@ -33,6 +33,12 @@ pub struct Imu3dRig {
     pub shake_timer: f32,
     /// Sensor temperature (°C).
     pub temp_c: f32,
+
+    /// Optional live hardware IMU override (e.g. real Android Accelerometer + Gyroscope).
+    /// When `Some`, `sample()` uses this live sensor reading directly while still allowing
+    /// transient shake impulses on top.
+    #[serde(skip)]
+    pub external_sample: Option<ImuSample>,
 }
 
 impl Default for Imu3dRig {
@@ -51,6 +57,7 @@ impl Default for Imu3dRig {
             wrist_raise_timer: 0.0,
             shake_timer: 0.0,
             temp_c: 31.4,
+            external_sample: None,
         }
     }
 }
@@ -89,6 +96,38 @@ impl Imu3dRig {
         self.wrist_raise_timer = 0.65;
     }
 
+    /// Feed a real physical 6-axis IMU sample (e.g. Android Accelerometer in `g` + Gyroscope in `deg/s`).
+    /// Also updates `pitch_deg`/`roll_deg` and gyro telemetry fields so HUDs stay in sync.
+    pub fn set_external_sample(&mut self, sample: ImuSample) {
+        let clamped = ImuSample {
+            ax: sample.ax.clamp(-16.0, 16.0),
+            ay: sample.ay.clamp(-16.0, 16.0),
+            az: sample.az.clamp(-16.0, 16.0),
+            gx: sample.gx.clamp(-2048.0, 2048.0),
+            gy: sample.gy.clamp(-2048.0, 2048.0),
+            gz: sample.gz.clamp(-2048.0, 2048.0),
+            temp_c: sample.temp_c,
+        };
+        self.pitch_deg = clamped.ay.atan2(clamped.az).to_degrees();
+        let yz = (clamped.ay * clamped.ay + clamped.az * clamped.az).sqrt();
+        self.roll_deg = (-clamped.ax).atan2(yz).to_degrees();
+        self.gx_dps = clamped.gx;
+        self.gy_dps = clamped.gy;
+        self.gz_dps = clamped.gz;
+        self.temp_c = clamped.temp_c;
+        self.external_sample = Some(clamped);
+    }
+
+    /// Disable live hardware IMU override and return to the virtual 3D drag rig.
+    pub fn clear_external_sample(&mut self) {
+        self.external_sample = None;
+    }
+
+    /// Returns `true` when fed by a live hardware sensor (e.g. Android phone IMU).
+    pub fn is_external_active(&self) -> bool {
+        self.external_sample.is_some()
+    }
+
     /// Reset watch flat face-up on desk (Z = +1g).
     pub fn reset_flat(&mut self) {
         self.pitch_deg = 0.0;
@@ -103,6 +142,7 @@ impl Imu3dRig {
         self.auto_spin = false;
         self.shake_timer = 0.0;
         self.wrist_raise_timer = 0.0;
+        self.external_sample = None;
     }
 
     /// Advance 3D IMU physics by `dt_s` seconds (damping gyro/linear impulses, running active animations).
@@ -171,6 +211,25 @@ impl Imu3dRig {
 
     /// Sample QMI8658 accelerometer (gravity projected into body frame + linear accel) & gyroscope.
     pub fn sample(&self) -> ImuSample {
+        if let Some(ext) = self.external_sample {
+            if !self.auto_spin && self.wrist_raise_timer <= 0.0 {
+                let shake_active = self.shake_timer > 0.0;
+                return ImuSample {
+                    ax: (ext.ax + if shake_active { self.linear_ax } else { 0.0 })
+                        .clamp(-16.0, 16.0),
+                    ay: (ext.ay + if shake_active { self.linear_ay } else { 0.0 })
+                        .clamp(-16.0, 16.0),
+                    az: (ext.az + if shake_active { self.linear_az } else { 0.0 })
+                        .clamp(-16.0, 16.0),
+                    gx: ext.gx.clamp(-2048.0, 2048.0),
+                    gy: ext.gy.clamp(-2048.0, 2048.0),
+                    gz: (ext.gz + if shake_active { self.gz_dps } else { 0.0 })
+                        .clamp(-2048.0, 2048.0),
+                    temp_c: ext.temp_c,
+                };
+            }
+        }
+
         // World gravity = [0, 0, +1g]. Body gravity = R^T * [0, 0, 1] = bottom row of R!
         let r = self.rotation_matrix();
         let gx_grav = r[2][0];

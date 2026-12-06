@@ -134,6 +134,16 @@ Export `os_init` and `os_frame`, build for `wasm32-unknown-unknown`, and drag & 
 
 Use the freestanding C header and stubs in **[sdk/c/README.md](sdk/c/README.md)** (`zig cc -target wasm32-freestanding`) to compile existing C/LVGL firmware (such as official Waveshare LVGL demos) straight into a `.wasm` and drop it onto `espsim`.
 
+### Option C — Run & Test on Android (Real Accelerometer, Gyroscope & Touch)
+
+Run the exact same 1:1 hardware-constrained simulator natively on an Android phone with live **Accelerometer + Gyroscope** mapped to the QMI8658 IMU, 2-point capacitive touch, Volume keys mapped to BOOT/PWR, real battery & RTC sync, and instant `.wasm` hot-reload:
+
+```bash
+./scripts/run-android.sh --wasm ../amide-esp-os/target/wasm32-unknown-unknown/release-guest/amide_esp_os.wasm
+```
+
+See **[docs/ANDROID.md](docs/ANDROID.md)** for full setup, APK build flags, and hot-reload instructions.
+
 ---
 
 <details>
@@ -156,9 +166,12 @@ crates/
 ├── esp32s3-soc/         # 1:1 VirtualBoard physics (CO5300 QSPI+TE, 32KB DCache, 3D IMU, Radios, Profiler)
 ├── esp32s3-wasm-vm/     # Xtensa LX7 basic-block cycle rewriter + wasmtime Cranelift JIT runner
 ├── os-starter/          # #![no_std] demo OS (60 FPS Watchface + f64 / PSRAM / TE Tearing stress tests)
-└── espsim/              # Minimalist 4× MSAA Multi-Device Studio GUI + Headless AI-Agent CLI
+├── espsim/              # Minimalist 4× MSAA Multi-Device Studio GUI + Headless AI-Agent CLI
+└── espsim-android/      # JNI native library (`libespsim_android.so`) for Android ARM64 / x86_64
+android/                 # Native Android app (real Accelerometer/Gyro, multi-touch, BLE/Wi-Fi, .wasm loader)
+scripts/                 # One-command Android build & ADB deploy/hot-reload scripts
 sdk/c/                   # Freestanding C / C++ / LVGL SDK (esp_hal.h, libc_stubs.c, sysroot_inc/)
-docs/                    # Hardware flashing guide (FLASHING_HARDWARE.md) & README assets
+docs/                    # Hardware flashing guide (FLASHING_HARDWARE.md), Android guide (ANDROID.md) & assets
 ```
 
 </details>
