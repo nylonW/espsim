@@ -3,12 +3,13 @@
 //! 1:1 Hardware Abstraction Layer for the **Waveshare ESP32-S3-Touch-AMOLED-1.75C**.
 //!
 //! Write your `#![no_std]` Rust OS against [`BoardHal`]. The exact same OS code compiles to:
-//! 1. `wasm32-unknown-unknown` — runs inside the deterministic Xtensa LX7 cycle-metered emulator VM
-//! 2. Native host (`x86_64` / `aarch64`) — runs directly in the emulator with hardware bus physics
-//! 3. Real ESP32-S3R8 hardware (`xtensa-esp32s3-none-elf`) — via a thin `esp-hal` adapter
+//! 1. `wasm32-unknown-unknown` — runs inside the deterministic Xtensa LX7 cycle-metered `espsim` simulator VM
+//! 2. Native host (`x86_64` / `aarch64`) — runs directly in `espsim` with hardware bus physics
+//! 3. Real ESP32-S3R8 hardware (`xtensa-esp32s3-none-elf`) — via [`hw_drivers::WaveshareHardwareBoard`] and `espflash`
 
 pub mod color;
 pub mod hw;
+pub mod hw_drivers;
 pub mod types;
 
 #[cfg(target_arch = "wasm32")]
@@ -115,7 +116,7 @@ pub trait BoardHal {
 
     /// Start a non-blocking HTTP/HTTPS GET request over the active Wi-Fi connection.
     ///
-    /// - In `espemu`: bridges transparently to the **host machine's real internet** on a background thread.
+    /// - In `espsim`: bridges transparently to the **host machine's real internet** on a background thread.
     /// - On real ESP32-S3: maps to `esp-idf-svc` / `reqwless` HTTP client.
     /// - Returns a non-zero `req_id` on launch, or `0` if Wi-Fi is not connected.
     fn http_get(&mut self, url: &str) -> u32;

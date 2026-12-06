@@ -1,9 +1,9 @@
 [package]
-name = "espemu"
+name = "espsim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Interactive 3D GUI emulator & headless AI-agent CLI for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
+description = "Interactive 3D Multi-Device Studio simulator & headless AI-agent CLI for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
 
 [dependencies]
 waveshare-175c-hal = { path = "../waveshare-175c-hal" }

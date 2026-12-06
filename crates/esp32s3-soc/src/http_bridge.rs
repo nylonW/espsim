@@ -1,6 +1,6 @@
 //! Non-blocking Host Internet HTTP/HTTPS Bridge for `esp32s3-soc`.
 //!
-//! When the virtual ESP32-S3 is connected to Wi-Fi inside `espemu`, guest `BoardHal::http_get()`
+//! When the virtual ESP32-S3 is connected to Wi-Fi inside `espsim`, guest `BoardHal::http_get()`
 //! calls are transparently executed on a background host thread using the host machine's real
 //! internet connection, without ever blocking the 60 FPS AMOLED render loop!
 

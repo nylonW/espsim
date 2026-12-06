@@ -1,4 +1,4 @@
-//! Full-bleed minimalist multi-device desktop GUI for the Waveshare ESP32-S3-Touch-AMOLED-1.75C emulator.
+//! Full-bleed minimalist multi-device desktop GUI for the Waveshare ESP32-S3-Touch-AMOLED-1.75C simulator (`espsim`).
 //!
 //! Layout:
 //! - Full-bleed animated ambient mesh-gradient canvas
@@ -2328,14 +2328,14 @@ pub fn launch_gui(runner: EmulatorRunner, renderer: GuiRenderer) -> Result<(), S
         wgpu_options,
         multisampling: 4,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Waveshare ESP32-S3 AMOLED 1.75C Studio")
+            .with_title("espsim — Waveshare ESP32-S3 AMOLED 1.75C Studio")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
 
     let res = eframe::run_native(
-        "Waveshare ESP32-S3 AMOLED 1.75C Studio",
+        "espsim — Waveshare ESP32-S3 AMOLED 1.75C Studio",
         options,
         Box::new(move |cc| {
             println!("[GUI] Renderer context initialized cleanly.");

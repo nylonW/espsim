@@ -1,8 +1,8 @@
-# AGENTS.md — Developing & Optimizing a 60 FPS Rust OS on Waveshare ESP32-S3-Touch-AMOLED-1.75C
+# AGENTS.md — Developing & Optimizing a 60 FPS OS on Waveshare ESP32-S3-Touch-AMOLED-1.75C
 
-This repository provides a **1:1 hardware-constrained emulator** for the **Waveshare ESP32-S3-Touch-AMOLED-1.75C** so AI coding agents and developers can write a `#![no_std]` Rust OS and deterministically verify 60 FPS performance before flashing real hardware.
+This repository (`espsim`) provides a **1:1 hardware-constrained HAL-level simulator & SDK** for the **Waveshare ESP32-S3-Touch-AMOLED-1.75C** so AI coding agents and developers can write `#![no_std]` Rust or C/LVGL firmware and deterministically verify 60 FPS performance before flashing real hardware.
 
-## Real Hardware Limits Enforced by the Emulator
+## Real Hardware Limits Enforced by `espsim`
 - **MCU**: Dual-core Xtensa LX7 @ **240 MHz** (**4,000,000 cycles/core per 16.67 ms 60 Hz frame**)
 - **No `f64` FPU**: Single-precision `f32` is hardware-accelerated (~2 cyc), but **`f64` runs in software (48–115 cycles/op)** and is explicitly flagged in the profiler!
 - **Internal SRAM**: **512 KB total** (hard linker cap via `.cargo/config.toml`; ~128 KB system + 72 KB if Wi-Fi enabled + 42 KB if BLE enabled).
@@ -15,14 +15,14 @@ This repository provides a **1:1 hardware-constrained emulator** for the **Waves
 
 ## Agent Closed-Loop Workflow (Build -> Simulate -> Inspect -> Optimize)
 
-1. **Edit the `#![no_std]` OS** in `crates/os-starter/src/` (or add your own OS crate depending only on `waveshare-175c-hal` and exporting `os_init` + `os_frame`).
+1. **Edit the `#![no_std]` OS** in `crates/os-starter/src/` (or add your own OS crate depending only on `waveshare-175c-hal`, or C/LVGL using `sdk/c/esp_hal.h`, exporting `os_init` + `os_frame`).
 2. **Build the deterministic WASM guest**:
    ```bash
    cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
    ```
 3. **Run headless simulation with screenshots, JSON perf report, and 60 FPS CI assertions**:
    ```bash
-   cargo run --release -p espemu -- run \
+   cargo run --release -p espsim -- run \
      --wasm target/wasm32-unknown-unknown/release-guest/os_starter.wasm \
      --frames 60 \
      --scenario scenarios/boot_60fps.json \

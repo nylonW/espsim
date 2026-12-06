@@ -15,14 +15,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: espemu-windows-x86_64.zip
-            bin: target/release/espemu.exe
+            artifact: espsim-windows-x86_64.zip
+            bin: target/release/espsim.exe
           - os: ubuntu-latest
-            artifact: espemu-linux-x86_64.tar.gz
-            bin: target/release/espemu
+            artifact: espsim-linux-x86_64.tar.gz
+            bin: target/release/espsim
           - os: macos-latest
-            artifact: espemu-macos-aarch64.tar.gz
-            bin: target/release/espemu
+            artifact: espsim-macos-aarch64.tar.gz
+            bin: target/release/espsim
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -40,17 +40,17 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Build starter OS WASM guest & release espemu
+      - name: Build starter OS WASM guest & release espsim
         run: |
           cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
-          cargo build --release -p espemu
+          cargo build --release -p espsim
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/espemu.exe dist/
+          Copy-Item target/release/espsim.exe dist/
           Copy-Item target/wasm32-unknown-unknown/release-guest/os_starter.wasm dist/
           Copy-Item LICENSE, README.md dist/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.artifact }}

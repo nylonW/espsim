@@ -1,4 +1,4 @@
-//! Entry point for `espemu`: Interactive 3D GUI + Headless AI-Agent CLI.
+//! Entry point for `espsim`: Interactive 3D Multi-Device Studio Simulator + Headless AI-Agent CLI.
 
 mod gui;
 mod headless;
@@ -33,8 +33,8 @@ static LOGGER: StderrLogger = StderrLogger;
 
 #[derive(Parser)]
 #[command(
-    name = "espemu",
-    about = "1:1 hardware-constrained emulator for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
+    name = "espsim",
+    about = "1:1 hardware-constrained simulator & SDK for Waveshare ESP32-S3-Touch-AMOLED-1.75C"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,7 +43,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch the interactive 3D circular AMOLED desktop emulator with live 60 FPS profiler.
+    /// Launch the interactive 3D circular AMOLED Multi-Device Studio simulator with live 60 FPS profiler.
     Gui {
         /// Path to compiled `wasm32-unknown-unknown` Rust OS `.wasm` binary.
         /// If omitted, auto-loads `target/wasm32-unknown-unknown/release/os_starter.wasm` if present.
@@ -120,7 +120,7 @@ fn resolve_runner(
     if let Some(path) = wasm {
         return EmulatorRunner::new_wasm(&path, cfg);
     }
-    // Auto-discover built starter OS WASM guest (both from repo root and relative to espemu.exe)!
+    // Auto-discover built starter OS WASM guest (both from repo root and relative to espsim.exe)!
     let mut default_paths = vec![
         PathBuf::from("target/wasm32-unknown-unknown/release-guest/os_starter.wasm"),
         PathBuf::from("target/wasm32-unknown-unknown/release/os_starter.wasm"),
@@ -136,13 +136,13 @@ fn resolve_runner(
     for p in default_paths {
         if p.exists() {
             println!(
-                "[EMU] Auto-loaded deterministic WASM guest: {}",
+                "[SIM] Auto-loaded deterministic WASM guest: {}",
                 p.display()
             );
             return EmulatorRunner::new_wasm(&p, cfg);
         }
     }
-    println!("[EMU] No .wasm guest found; falling back to native starter OS (build WASM with `cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest`).");
+    println!("[SIM] No .wasm guest found; falling back to native starter OS (build WASM with `cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest`).");
     Ok(EmulatorRunner::new_native(cfg))
 }
 

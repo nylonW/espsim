@@ -49,12 +49,12 @@ jobs:
       - name: Build starter OS WASM guest (release-guest)
         run: cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
 
-      - name: Build espemu CLI & GUI (release)
-        run: cargo build --release -p espemu
+      - name: Build espsim CLI & GUI (release)
+        run: cargo build --release -p espsim
 
       - name: Run deterministic 60 FPS CI gate (80 MHz QSPI, 0 tears)
         run: |
-          ./target/release/espemu run \
+          ./target/release/espsim run \
             --wasm target/wasm32-unknown-unknown/release-guest/os_starter.wasm \
             --frames 60 \
             --scenario scenarios/boot_60fps.json \
@@ -65,7 +65,7 @@ jobs:
 
       - name: Verify stress scenarios detect f64/PSRAM/TE bottlenecks
         run: |
-          ./target/release/espemu run \
+          ./target/release/espsim run \
             --wasm target/wasm32-unknown-unknown/release-guest/os_starter.wasm \
             --frames 75 \
             --scenario scenarios/stress_all_scenes.json \
@@ -93,8 +93,8 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build WASM guest + Windows espemu binary
+      - name: Build WASM guest + Windows espsim binary
         run: |
           cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
-          cargo build --release -p espemu
-          .\target\release\espemu.exe run --wasm target\wasm32-unknown-unknown\release-guest\os_starter.wasm --frames 30 --assert-min-fps 58.0 --assert-max-tears 0
+          cargo build --release -p espsim
+          .\target\release\espsim.exe run --wasm target\wasm32-unknown-unknown\release-guest\os_starter.wasm --frames 30 --assert-min-fps 58.0 --assert-max-tears 0

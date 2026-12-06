@@ -1,20 +1,20 @@
 <div align="center">
 
-# ESP32-S3 AMOLED 1.75C Studio
+# espsim — ESP32-S3 AMOLED 1.75C Simulator & SDK
 
-**Write a `#![no_std]` Rust OS for the Waveshare ESP32-S3-Touch-AMOLED-1.75C — and optimize it to locked 60 FPS before ever touching USB-C.**
+**Build, simulate, and profile 60 FPS Rust & C/LVGL firmware for the Waveshare ESP32-S3-Touch-AMOLED-1.75C — then flash the exact same HAL code to real silicon.**
 
-[![CI — 60 FPS Gate](https://github.com/nylonW/espemulator/actions/workflows/ci.yml/badge.svg)](https://github.com/nylonW/espemulator/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/Rust-no__std%20%2B%20WASM%20JIT-4F8BFF?style=flat-square)](#architecture)
+[![CI — 60 FPS Gate](https://github.com/nylonW/espsim/actions/workflows/ci.yml/badge.svg)](https://github.com/nylonW/espsim/actions/workflows/ci.yml)
+[![Rust + C/LVGL](https://img.shields.io/badge/SDK-Rust%20no__std%20%2B%20C%2FLVGL-4F8BFF?style=flat-square)](#build-your-own-os-or-lvgl-app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34D399?style=flat-square)](LICENSE)
 
 <br/>
 
-<img src="docs/assets/hero_studio.jpg" alt="Waveshare ESP32-S3 AMOLED 1.75C Multi-Device Studio Emulator" width="100%"/>
+<img src="docs/assets/hero_studio.jpg" alt="espsim — Waveshare ESP32-S3 AMOLED 1.75C Multi-Device Studio Simulator" width="100%"/>
 
 <br/>
 
-*1:1 hardware-constrained board emulator · Deterministic 240 MHz Xtensa LX7 cycle metering · Multi-Device GUI · Built for humans & AI coding agents*
+*HAL-level hardware-constrained simulator · Deterministic 240 MHz Xtensa LX7 cycle metering · Multi-Device Studio GUI · Built for humans & AI coding agents*
 
 </div>
 
@@ -22,11 +22,13 @@
 
 ## Why This Exists (in 3 Seconds)
 
-Desktop simulators run your UI at 1000 FPS — then your code lags at 14 FPS on real silicon.
+Generic PC simulators run your UI at 1000 FPS — then your firmware lags at 14 FPS on real hardware.
 
-**This emulator enforces the exact physical limits of the Waveshare ESP32-S3-Touch-AMOLED-1.75C:** if your Rust OS accidentally uses `f64` math, thrashes the 32 KB PSRAM DCache, misses the 16.67 ms TE scanline, or runs QSPI at 40 MHz — **it stutters, drops frames, and tears on screen just like the real watch.**
+**`espsim` enforces the exact physical limits of the Waveshare ESP32-S3-Touch-AMOLED-1.75C:** if your OS or LVGL UI accidentally uses `f64` math, thrashes the 32 KB PSRAM DCache, misses the 16.67 ms TE scanline, or runs QSPI at 40 MHz — **it stutters, drops frames, and tears on screen just like the real watch.**
 
-### Real Emulator Output — 60 FPS vs. Real Hardware Bottlenecks
+> **Simulator vs. ISA Emulator:** Like Apple's *iOS Simulator*, `espsim` is a **HAL-level hardware simulator** — it compiles your Rust or C/LVGL source to cycle-metered WebAssembly (`wasm32`) rather than interpreting raw Xtensa `.bin` flash dumps like QEMU. That makes it fast enough for live 60 FPS multi-device debugging, deterministic AI-agent loops, and 1:1 CO5300/PSRAM profiling — while [`waveshare-175c-hal::hw_drivers`](docs/FLASHING_HARDWARE.md) lets you compile the exact same OS to a real ESP32-S3 `.elf` / `.bin`.
+
+### Real Simulator Output — 60 FPS vs. Real Hardware Bottlenecks
 
 <table>
   <tr>
@@ -53,11 +55,14 @@ Desktop simulators run your UI at 1000 FPS — then your code lags at 14 FPS on 
 ## Key Features
 
 - **Multi-Device Studio GUI (4× MSAA, DirectX 12 / Vulkan / OpenGL)**
-  - **Left floating `DEVICES` sidebar**: run multiple watches side-by-side (e.g., `80 MHz` vs `40 MHz`, or two different OS builds), inline rename, power on/off, duplicate, delete via **right-click context menu**.
-  - **Drag & Drop `.wasm`** anywhere on the window (or click **Load `.wasm`...**) + optional **Auto-Reload** whenever `cargo build` rebuilds your OS.
+  - **Left floating `DEVICES` sidebar**: run multiple watches side-by-side (e.g., `80 MHz` vs `40 MHz`, Rust OS vs C/LVGL demo), inline rename, power on/off, duplicate, delete via **right-click context menu**.
+  - **Drag & Drop `.wasm`** anywhere on the window (or click **Load `.wasm`...**) + optional **Auto-Reload** whenever your build updates.
   - **Interactive 3D IMU Rig (QMI8658)**: drag the 3D watch to tilt Pitch/Roll/Yaw, trigger *Wrist Raise*, *Shake*, or *3D Spin*.
-  - **Real Wi-Fi & BLE Cost**: toggle 2.4 GHz Wi-Fi (`-72 KB SRAM` + Core 0 ISR jitter) and BLE 5.0 (`-42 KB SRAM` + simulated phone GATT sender) live.
-  - **Real Local Clock**: virtual PCF85063 RTC syncs directly to your machine's local time.
+  - **Real Wi-Fi & BLE Cost**: toggle 2.4 GHz Wi-Fi (`-72 KB SRAM` + Core 0 ISR jitter + host HTTP bridge) and BLE 5.0 (`-42 KB SRAM` + simulated phone GATT peer) live.
+  - **Real Local Clock**: virtual PCF85063 RTC syncs directly to your host machine's local time.
+- **Rust `#![no_std]` + C / LVGL SDK**
+  - Portable `waveshare-175c-hal` trait for Rust OSes + real CO5300/CST9217/QMI8658/AXP2101/PCF85063 register drivers for flashing `.bin`/`.elf` to real hardware.
+  - Freestanding [`sdk/c/`](sdk/c/README.md) (`esp_hal.h` + `libc_stubs.c`) to run C, C++, LVGL 8/9, or SquareLine Studio UIs directly in `espsim`.
 - **Deterministic AI-Agent CLI & 60 FPS CI Gate**
   - Run scripted touch/swipe/3D-IMU JSON scenarios headlessly, export circular PNG screenshots + JSON bottleneck diagnostics, and fail CI if FPS < 58 or tears > 0.
 
@@ -69,16 +74,16 @@ Desktop simulators run your UI at 1000 FPS — then your code lags at 14 FPS on 
 # 1. Add the WebAssembly guest target once
 rustup target add wasm32-unknown-unknown
 
-# 2. Build the #![no_std] starter OS & the Studio emulator
+# 2. Build the #![no_std] starter OS & the espsim Studio simulator
 cargo build -p os-starter --target wasm32-unknown-unknown --profile release-guest
-cargo build --release -p espemu
+cargo build --release -p espsim
 
 # 3. Launch the Multi-Device Studio GUI (or double-click start_gui.bat on Windows)
-./target/release/espemu gui
+./target/release/espsim gui
 ```
 
 - **Touch & swipe** right on the circular AMOLED glass (or press `B` / click the side **BOOT** button) to cycle the 4 built-in showcase scenes.
-- **Right-click** any watch in the left `DEVICES` sidebar to power on/off, rename, duplicate, or flash another `.wasm` OS.
+- **Right-click** any watch in the left `DEVICES` sidebar to power on/off, rename, duplicate, or load another `.wasm`.
 - Prefer OpenGL over DirectX 12 / Vulkan? Launch with `--renderer glow`.
 
 ---
@@ -87,14 +92,14 @@ cargo build --release -p espemu
 
 ```mermaid
 flowchart LR
-    A["Edit #![no_std] Rust OS"] --> B["Build wasm32 guest (~1s)"]
-    B --> C["espemu run (headless 60 FPS gate)"]
+    A["Edit Rust or C/LVGL OS"] --> B["Build wasm32 guest (~1s)"]
+    B --> C["espsim run (headless 60 FPS gate)"]
     C --> D["Inspect perf_report.json & PNGs"]
     D -->|Bottlenecks found| A
 ```
 
 ```bash
-./target/release/espemu run \
+./target/release/espsim run \
   --wasm target/wasm32-unknown-unknown/release-guest/os_starter.wasm \
   --frames 60 \
   --scenario scenarios/boot_60fps.json \
@@ -108,32 +113,35 @@ See [AGENTS.md](AGENTS.md) for the complete AI-agent playbook and ESP32-S3 60 FP
 
 ---
 
-## Build Your Own OS in a Separate Repository
+## Build Your Own OS or LVGL App
 
-Install `espemu` globally once:
+### Option A — `#![no_std]` Rust OS (Simulates in `espsim` & Flashes to Real Hardware)
+
+Install `espsim` globally once (or grab a prebuilt binary from GitHub Releases):
 ```bash
-cargo install --path crates/espemu
+cargo install --path crates/espsim
 ```
 
-Depend only on the zero-dependency `#![no_std]` HAL in your OS repo's `Cargo.toml`:
+Depend on the zero-dependency `#![no_std]` board HAL in your OS repo's `Cargo.toml`:
 ```toml
 [dependencies]
-waveshare-175c-hal = { git = "https://github.com/nylonW/espemulator" }
+waveshare-175c-hal = { git = "https://github.com/nylonW/espsim" }
 ```
 
-Export `os_init` and `os_frame`, build for `wasm32-unknown-unknown`, and drag & drop your `.wasm` directly onto the emulator window — or run:
-```bash
-espemu gui --wasm target/wasm32-unknown-unknown/release-guest/my_os.wasm
-```
+Export `os_init` and `os_frame`, build for `wasm32-unknown-unknown`, and drag & drop your `.wasm` onto `espsim` (or run `espsim gui --wasm my_os.wasm`). When ready for real silicon, wire `waveshare_175c_hal::hw_drivers::WaveshareHardwareBoard` and flash with `espflash` — see **[docs/FLASHING_HARDWARE.md](docs/FLASHING_HARDWARE.md)**.
+
+### Option B — C / C++ / LVGL / SquareLine Studio
+
+Use the freestanding C header and stubs in **[sdk/c/README.md](sdk/c/README.md)** (`zig cc -target wasm32-freestanding`) to compile existing C/LVGL firmware (such as official Waveshare LVGL demos) straight into a `.wasm` and drop it onto `espsim`.
 
 ---
 
 <details>
-<summary><strong>Hardware Specs Enforced 1:1 & Crate Architecture</strong> (click to expand)</summary>
+<summary><strong>Hardware Specs Enforced 1:1 & Repository Layout</strong> (click to expand)</summary>
 
 <br/>
 
-| Subsystem | Real Waveshare 1.75C Spec | Enforced by Emulator |
+| Subsystem | Real Waveshare 1.75C Spec | Enforced by `espsim` |
 | :--- | :--- | :--- |
 | **MCU** | Dual-Core Xtensa LX7 @ **240 MHz** | **4,000,000 cycles / 60 Hz frame** · Basic-block WASM cycle metering (`i32.div` = 32 cyc, hardware `f32` = 2 cyc, **software `f64` = 48–115 cyc**) |
 | **Internal SRAM** | **512 KB** total | Hard linker cap (`--max-memory=524288`, 32 KB stack) + ~128 KB system, **72 KB Wi-Fi**, **42 KB BLE** |
@@ -144,11 +152,13 @@ espemu gui --wasm target/wasm32-unknown-unknown/release-guest/my_os.wasm
 
 ```text
 crates/
-├── waveshare-175c-hal/  # Portable #![no_std] BoardHal trait, exact pinout, RGB565 helpers, WASM ABI
+├── waveshare-175c-hal/  # Portable #![no_std] BoardHal trait, pinout, RGB565, WASM ABI & real CO5300/I2C drivers
 ├── esp32s3-soc/         # 1:1 VirtualBoard physics (CO5300 QSPI+TE, 32KB DCache, 3D IMU, Radios, Profiler)
 ├── esp32s3-wasm-vm/     # Xtensa LX7 basic-block cycle rewriter + wasmtime Cranelift JIT runner
 ├── os-starter/          # #![no_std] demo OS (60 FPS Watchface + f64 / PSRAM / TE Tearing stress tests)
-└── espemu/              # Minimalist 4× MSAA Multi-Device Studio GUI + Headless AI-Agent CLI
+└── espsim/              # Minimalist 4× MSAA Multi-Device Studio GUI + Headless AI-Agent CLI
+sdk/c/                   # Freestanding C / C++ / LVGL SDK (esp_hal.h, libc_stubs.c, sysroot_inc/)
+docs/                    # Hardware flashing guide (FLASHING_HARDWARE.md) & README assets
 ```
 
 </details>
