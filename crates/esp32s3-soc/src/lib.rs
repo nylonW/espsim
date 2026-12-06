@@ -16,7 +16,9 @@ use http_bridge::HostHttpBridge;
 use imu::Imu3dRig;
 use profiler::{CycleBreakdown, FrameMetrics, PerfReport};
 use psram::OctalPsram;
-use waveshare_175c_hal::hw::{CPU_FREQ_HZ, FRAME_PERIOD_US, INTERNAL_SRAM_BYTES};
+use waveshare_175c_hal::hw::{
+    CPU_FREQ_HZ, FRAMEBUFFER_RGB888_BYTES, FRAME_PERIOD_US, INTERNAL_SRAM_BYTES,
+};
 use waveshare_175c_hal::types::*;
 use waveshare_175c_hal::BoardHal;
 
@@ -42,6 +44,11 @@ pub struct SocConfig {
     pub native_slowdown_factor: f64,
     pub wifi_enabled_default: bool,
     pub ble_enabled_default: bool,
+    /// When `true` (headless CI & deterministic benchmarks), PCF85063 RTC derives time strictly
+    /// from `rtc_base_epoch_sec + virtual_time_us` instead of host wall clock.
+    pub deterministic_rtc: bool,
+    /// Controls whether guest `http_get()` calls may use the host network bridge.
+    pub allow_host_http: bool,
 }
 
 impl Default for SocConfig {
@@ -52,6 +59,8 @@ impl Default for SocConfig {
             native_slowdown_factor: 4.0,
             wifi_enabled_default: false,
             ble_enabled_default: false,
+            deterministic_rtc: false,
+            allow_host_http: true,
         }
     }
 }
@@ -170,6 +179,7 @@ impl VirtualBoard {
             record_all_frames: false,
             config,
         };
+        board.http_bridge.allow_host_network = board.config.allow_host_http;
         if board.config.wifi_enabled_default {
             board.wifi_set_enabled(true);
         }
@@ -188,12 +198,12 @@ impl VirtualBoard {
 
     /// Total simulated Internal SRAM currently occupied (System + Wi-Fi + BLE + OS).
     pub fn total_sram_used_bytes(&self) -> u32 {
-        let mut used = BASE_SYSTEM_SRAM_BYTES + self.os_reported_sram_bytes;
+        let mut used = BASE_SYSTEM_SRAM_BYTES.saturating_add(self.os_reported_sram_bytes);
         if self.radio.wifi_enabled {
-            used += WIFI_SRAM_RESERVATION_BYTES;
+            used = used.saturating_add(WIFI_SRAM_RESERVATION_BYTES);
         }
         if self.radio.ble_enabled {
-            used += BLE_SRAM_RESERVATION_BYTES;
+            used = used.saturating_add(BLE_SRAM_RESERVATION_BYTES);
         }
         used
     }
@@ -343,6 +353,10 @@ impl VirtualBoard {
         self.imu.step((frame_ms / 1000.0) as f32);
 
         self.frame_cycles.psram_stall_cycles = self.psram.frame_stall_cycles;
+        self.frame_cycles.sram_mem_cycles = self
+            .frame_cycles
+            .sram_mem_cycles
+            .saturating_add(self.psram.frame_hit_cycles);
         let total_cycles = self.frame_cycles.total();
         let cpu_time_ms = (total_cycles as f64) / 240_000.0;
 
@@ -504,12 +518,14 @@ impl BoardHal for VirtualBoard {
         async_dma: bool,
     ) {
         let bpp = self.display.color_mode.bytes_per_pixel();
-        let len = (w as usize) * (h as usize) * bpp;
+        let len = (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(bpp)
+            .min(FRAMEBUFFER_RGB888_BYTES);
         let start = psram_addr as usize;
-        let pixels = if start + len <= self.psram.memory.len() {
-            self.psram.memory[start..start + len].to_vec()
-        } else {
-            vec![0u8; len]
+        let pixels = match start.checked_add(len) {
+            Some(end) if end <= self.psram.memory.len() => self.psram.memory[start..end].to_vec(),
+            _ => vec![0u8; len],
         };
         self.display_flush_rect(x, y, w, h, &pixels, MemoryRegion::Psram, async_dma);
     }
@@ -558,11 +574,17 @@ impl BoardHal for VirtualBoard {
     fn rtc_read(&mut self) -> RtcDateTime {
         self.frame_i2c_us += I2C_RTC_US;
         self.advance_us(I2C_RTC_US);
-        read_host_local_rtc(
-            self.rtc_base_epoch_sec,
-            self.rtc_utc_offset_sec,
-            self.virtual_time_us,
-        )
+        if self.config.deterministic_rtc {
+            let secs =
+                (self.rtc_base_epoch_sec as i64) + (self.virtual_time_us / 1_000_000.0) as i64;
+            epoch_to_rtc(secs, self.rtc_utc_offset_sec)
+        } else {
+            read_host_local_rtc(
+                self.rtc_base_epoch_sec,
+                self.rtc_utc_offset_sec,
+                self.virtual_time_us,
+            )
+        }
     }
 
     fn buttons_read(&mut self) -> ButtonState {
@@ -576,6 +598,9 @@ impl BoardHal for VirtualBoard {
         } else {
             WifiState::Off
         };
+        if !enabled {
+            self.http_bridge.cancel_all();
+        }
         self.update_sram_accounting();
         self.push_log(format!(
             "[WIFI] Radio {} (SRAM reserved: {} KB)",
@@ -592,6 +617,7 @@ impl BoardHal for VirtualBoard {
         if !self.radio.wifi_enabled {
             self.wifi_set_enabled(true);
         }
+        self.http_bridge.cancel_all();
         self.radio.wifi_ssid = ssid.to_string();
         self.radio.wifi_status.state = WifiState::Connecting;
         self.radio.wifi_connect_timer_frames = 15;
@@ -599,6 +625,7 @@ impl BoardHal for VirtualBoard {
     }
 
     fn wifi_disconnect(&mut self) {
+        self.http_bridge.cancel_all();
         self.radio.wifi_connect_timer_frames = 0;
         self.radio.wifi_was_connected_before_scan = false;
         self.radio.wifi_status.ip = [0, 0, 0, 0];
@@ -843,16 +870,8 @@ fn read_host_local_rtc(
     }
 }
 
-#[cfg(not(windows))]
-fn read_host_local_rtc(
-    fallback_epoch: u64,
-    utc_offset_sec: i32,
-    virtual_time_us: f64,
-) -> RtcDateTime {
-    let utc_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_else(|_| (fallback_epoch as i64) + (virtual_time_us / 1_000_000.0) as i64);
+/// Convert a Unix epoch timestamp + timezone offset into a Gregorian [`RtcDateTime`].
+pub fn epoch_to_rtc(utc_secs: i64, utc_offset_sec: i32) -> RtcDateTime {
     let local_secs = utc_secs + (utc_offset_sec as i64);
     let days = local_secs.div_euclid(86_400);
     let tod = local_secs.rem_euclid(86_400) as u64;
@@ -877,6 +896,19 @@ fn read_host_local_rtc(
         minute: ((tod % 3600) / 60) as u8,
         second: (tod % 60) as u8,
     }
+}
+
+#[cfg(not(windows))]
+fn read_host_local_rtc(
+    fallback_epoch: u64,
+    utc_offset_sec: i32,
+    virtual_time_us: f64,
+) -> RtcDateTime {
+    let utc_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(|_| (fallback_epoch as i64) + (virtual_time_us / 1_000_000.0) as i64);
+    epoch_to_rtc(utc_secs, utc_offset_sec)
 }
 
 #[cfg(test)]
@@ -1001,5 +1033,73 @@ mod tests {
         assert!(!rig.is_external_active());
         rig.reset_flat();
         assert!((rig.sample().az - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn display_scanout_and_tears_invariant_to_advance_granularity() {
+        let run = |qspi_mhz: u32, start_us: f64, y: u16, step_us: f64| -> (Vec<u8>, u32) {
+            let mut disp = Co5300Display::new(qspi_mhz);
+            let pixels = vec![0xFFu8; 466 * 64 * 2];
+            disp.submit_flush(
+                start_us,
+                0,
+                y,
+                466,
+                64,
+                &pixels,
+                MemoryRegion::InternalSram,
+                true,
+            );
+            let mut t = start_us;
+            while t < 16_000.0 {
+                t = (t + step_us).min(16_000.0);
+                disp.advance_to(t);
+            }
+            (disp.presented_rgba, disp.frame_tearing_events)
+        };
+
+        // Case 1: 40 MHz DMA starts ahead of scanline (y=18, scan=15) -> scanline overtakes DMA!
+        let (px_10, tears_10) = run(40, 500.0, 18, 10.0);
+        let (px_250, tears_250) = run(40, 500.0, 18, 250.0);
+        let (px_big, tears_big) = run(40, 500.0, 18, 15_500.0);
+        assert_eq!(px_10, px_250, "40MHz 10us vs 250us scanout diverged");
+        assert_eq!(px_10, px_big, "40MHz 10us vs single-step scanout diverged");
+        assert_eq!(tears_10, tears_250);
+        assert_eq!(tears_10, tears_big);
+        assert!(tears_10 > 0, "expected 40MHz scanline overtake tear");
+
+        // Case 2: 80 MHz DMA starts behind scanline (y=20, scan=30) -> DMA overtakes scanline!
+        let (px2_10, tears2_10) = run(80, 1_000.0, 20, 10.0);
+        let (px2_250, tears2_250) = run(80, 1_000.0, 20, 250.0);
+        assert_eq!(px2_10, px2_250, "80MHz 10us vs 250us scanout diverged");
+        assert_eq!(tears2_10, tears2_250);
+        assert!(tears2_10 > 0, "expected 80MHz DMA overtake tear");
+    }
+
+    #[test]
+    fn rtc_civil_calendar_leap_day_and_timezone() {
+        // 2024-02-29 23:30:00 UTC -> 1709249400
+        let utc = epoch_to_rtc(1_709_249_400, 0);
+        assert_eq!(
+            (utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second),
+            (2024, 2, 29, 23, 30, 0)
+        );
+        // +1h crosses midnight into 2024-03-01 00:30:00
+        let cet = epoch_to_rtc(1_709_249_400, 3600);
+        assert_eq!(
+            (cet.year, cet.month, cet.day, cet.hour, cet.minute, cet.second),
+            (2024, 3, 1, 0, 30, 0)
+        );
+    }
+
+    #[test]
+    fn psram_unaligned_u16_touches_two_cache_lines() {
+        let mut psram = OctalPsram::new();
+        // Address 31 straddles line 0 (bytes 0..32) and line 1 (bytes 32..64)
+        let _ = psram.write_u16(31, 0xABCD, false);
+        assert_eq!(psram.frame_misses, 2);
+        let (val, _) = psram.read_u16(31, false);
+        assert_eq!(val, 0xABCD);
+        assert_eq!(psram.frame_hits, 2);
     }
 }

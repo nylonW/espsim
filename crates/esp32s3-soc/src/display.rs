@@ -33,6 +33,9 @@ pub struct PendingDmaTransfer {
     pub start_us: f64,
     pub end_us: f64,
     pub rows_committed: u16,
+    pub saw_ahead_of_scan: bool,
+    pub saw_behind_scan: bool,
+    pub tear_recorded: bool,
 }
 
 pub struct Co5300Display {
@@ -156,63 +159,126 @@ impl Co5300Display {
     }
 
     /// Advance the physical panel scanline and progressive GDMA GRAM writes up to `now_us`.
+    ///
+    /// Uses exact discrete row-event ordering (DMA row commit timestamps vs panel scanline
+    /// latch timestamps) so the scanned framebuffer and tear count are strictly invariant to
+    /// how often the caller invokes `advance_to`.
     pub fn advance_to(&mut self, now_us: f64) {
         if now_us <= self.last_scan_us {
             self.current_scanline = Self::scanline_at(now_us);
             return;
         }
 
-        // Step in small slices (~0.5 ms) when DMA is active so scanline vs DMA race produces
-        // authentic horizontal screen tearing at the exact crossing row!
-        let step_us = if self.active_dma.is_some() {
-            250.0
-        } else {
-            now_us - self.last_scan_us
-        };
-
+        let row_scan_us = ACTIVE_SCAN_US / (DISPLAY_HEIGHT as f64);
         let mut t = self.last_scan_us;
+
+        // While a GDMA transfer is active, interleave individual DMA row commits and panel
+        // scanline row latches in exact chronological timestamp order.
         while t < now_us {
-            let next_t = (t + step_us).min(now_us);
-            self.commit_dma_up_to(next_t);
-            self.scan_rows_between(t, next_t);
-            t = next_t;
+            let Some(next_dma_t) = self.next_dma_row_commit_us() else {
+                // No active DMA left: fast-path scan the remaining interval directly.
+                self.scan_rows_between(t, now_us);
+                break;
+            };
+
+            let next_scan_t = Self::next_scan_row_latch_us(t, row_scan_us);
+            let event_t = next_dma_t.min(next_scan_t).min(now_us);
+
+            // Process whichever physical event happens first at `event_t`.
+            if next_dma_t <= next_scan_t && next_dma_t <= now_us {
+                self.commit_one_dma_row(next_dma_t);
+            }
+            if next_scan_t <= now_us && (next_scan_t - event_t).abs() <= 1e-6 {
+                let row = Self::scanline_at((next_scan_t - row_scan_us * 0.5).max(0.0));
+                if row < DISPLAY_HEIGHT {
+                    self.latch_row_to_glass(row);
+                    if row == DISPLAY_HEIGHT - 1 {
+                        self.recompute_luminance_sample();
+                    }
+                }
+            }
+
+            // Advance `t` strictly forward to avoid floating-point stalls.
+            t = if event_t > t {
+                event_t
+            } else {
+                (t + 1e-4).min(now_us)
+            };
+
+            // Retire completed DMA once `t` reaches `end_us`.
+            if let Some(dma) = &self.active_dma {
+                if t >= dma.end_us && dma.rows_committed >= dma.h {
+                    self.active_dma = None;
+                }
+            }
         }
 
         self.last_scan_us = now_us;
         self.current_scanline = Self::scanline_at(now_us);
     }
 
-    fn commit_dma_up_to(&mut self, now_us: f64) {
+    /// Exact virtual timestamp when the next uncommitted DMA row finishes writing to GRAM.
+    fn next_dma_row_commit_us(&self) -> Option<f64> {
+        let dma = self.active_dma.as_ref()?;
+        if dma.h == 0 || dma.rows_committed >= dma.h {
+            return Some(dma.end_us);
+        }
+        let dur = (dma.end_us - dma.start_us).max(0.0);
+        let frac = ((dma.rows_committed + 1) as f64) / (dma.h as f64);
+        Some(dma.start_us + dur * frac)
+    }
+
+    /// Exact virtual timestamp strictly after `t_us` when the next active scanline row latches.
+    fn next_scan_row_latch_us(t_us: f64, row_scan_us: f64) -> f64 {
+        let frame_idx = (t_us / FRAME_PERIOD_US).floor();
+        let frame_start = frame_idx * FRAME_PERIOD_US;
+        let phase = t_us - frame_start;
+        if phase < ACTIVE_SCAN_US {
+            let next_row_idx = (phase / row_scan_us).floor() + 1.0;
+            let cand = frame_start + next_row_idx * row_scan_us;
+            if cand > t_us + 1e-6 {
+                cand
+            } else {
+                frame_start + (next_row_idx + 1.0) * row_scan_us
+            }
+        } else {
+            // In VBlank: first row of next frame latches at `next_frame_start + row_scan_us`.
+            (frame_idx + 1.0) * FRAME_PERIOD_US + row_scan_us
+        }
+    }
+
+    fn commit_one_dma_row(&mut self, at_us: f64) {
         let Some(mut dma) = self.active_dma.take() else {
             return;
         };
 
-        let target_rows = if now_us >= dma.end_us {
-            dma.h
-        } else if now_us <= dma.start_us {
-            0
-        } else {
-            let frac = (now_us - dma.start_us) / (dma.end_us - dma.start_us).max(1e-6);
-            ((frac * dma.h as f64).floor() as u16).min(dma.h)
-        };
+        if dma.rows_committed < dma.h {
+            let local_y = dma.rows_committed;
+            let dst_y = dma.y.saturating_add(local_y);
+            let scanline_now = Self::scanline_at(at_us);
 
-        let scanline_now = Self::scanline_at(now_us);
-
-        if target_rows > dma.rows_committed {
-            let bpp = dma.color_mode.bytes_per_pixel();
-            let row_bytes = (dma.w as usize) * bpp;
-            for local_y in dma.rows_committed..target_rows {
-                let dst_y = dma.y.saturating_add(local_y);
-                if dst_y >= DISPLAY_HEIGHT {
-                    break;
+            if dst_y < DISPLAY_HEIGHT {
+                // Tearing detection: detect the exact row where GRAM writes cross the active
+                // scanline in either direction (DMA overtaking scanline OR scanline overtaking DMA).
+                if scanline_now < DISPLAY_HEIGHT {
+                    let crossed = if dst_y == scanline_now {
+                        true
+                    } else if dst_y > scanline_now {
+                        dma.saw_ahead_of_scan = true;
+                        dma.saw_behind_scan
+                    } else {
+                        dma.saw_behind_scan = true;
+                        dma.saw_ahead_of_scan
+                    };
+                    if crossed && !dma.tear_recorded {
+                        self.frame_tearing_events += 1;
+                        self.last_tear_row = Some(dst_y);
+                        dma.tear_recorded = true;
+                    }
                 }
 
-                // Tearing detection: writing a row right as the active scanline sweeps past it!
-                if scanline_now < DISPLAY_HEIGHT && dst_y == scanline_now && dma.h > 8 {
-                    self.frame_tearing_events += 1;
-                    self.last_tear_row = Some(dst_y);
-                }
-
+                let bpp = dma.color_mode.bytes_per_pixel();
+                let row_bytes = (dma.w as usize) * bpp;
                 let src_row_start = (local_y as usize) * row_bytes;
                 let dst_row_base = (dst_y as usize) * (DISPLAY_WIDTH as usize);
                 for local_x in 0..dma.w {
@@ -244,10 +310,10 @@ impl Co5300Display {
                     self.gram[dst_row_base + (dst_x as usize)] = pixel;
                 }
             }
-            dma.rows_committed = target_rows;
+            dma.rows_committed += 1;
         }
 
-        if now_us < dma.end_us {
+        if at_us < dma.end_us || dma.rows_committed < dma.h {
             self.active_dma = Some(dma);
         }
     }
@@ -389,6 +455,9 @@ impl Co5300Display {
             start_us,
             end_us,
             rows_committed: 0,
+            saw_ahead_of_scan: false,
+            saw_behind_scan: false,
+            tear_recorded: false,
         });
 
         if !async_dma {

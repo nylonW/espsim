@@ -41,46 +41,43 @@ pub const CO5300_ALIGNMENT: u16 = 2;
 /// Standard CO5300 column offset for 466×466 circular AMOLED panels.
 pub const CO5300_COLUMN_OFFSET: u16 = 6;
 
-/// Waveshare ESP32-S3-Touch-AMOLED-1.75C GPIO pinout.
+/// Waveshare ESP32-S3-Touch-AMOLED-1.75C official BSP GPIO pinout.
+///
+/// Note: The non-C **1.75** variant uses different reset/audio pins (`LCD_RST = 39`,
+/// `TOUCH_RST = 40`, `I2S_MCLK = 42`) and includes an SDMMC slot + TCA9554 + PCF85063.
 pub mod pins {
-    // CO5300 QSPI Display
+    // CO5300 QSPI Display (1.75C BSP)
     pub const LCD_CS: u8 = 12;
     pub const LCD_SCK: u8 = 38;
     pub const LCD_D0: u8 = 4;
     pub const LCD_D1: u8 = 5;
     pub const LCD_D2: u8 = 6;
     pub const LCD_D3: u8 = 7;
-    pub const LCD_RST: u8 = 39;
+    pub const LCD_RST: u8 = 1;
     pub const LCD_TE: u8 = 13;
 
-    // Shared System I2C Bus (Touch, PMIC, IMU, RTC, Audio, Expander)
+    // Shared System I2C Bus (Touch, PMIC, IMU, Audio)
     pub const I2C_SCL: u8 = 14;
     pub const I2C_SDA: u8 = 15;
 
-    // CST9217 Touch Control
+    // CST9217 Touch Control (1.75C BSP)
     pub const TOUCH_INT: u8 = 11;
-    pub const TOUCH_RST: u8 = 40;
+    pub const TOUCH_RST: u8 = 2;
 
     // Hardware Buttons
     pub const BTN_BOOT: u8 = 0;
 
-    // 1-Bit SDMMC MicroSD Slot
-    pub const SD_CMD: u8 = 1;
-    pub const SD_CLK: u8 = 2;
-    pub const SD_D0: u8 = 3;
-
-    // I2S Audio (ES8311 DAC + ES7210 ADC + NS4150B Amp)
-    pub const I2S_MCLK: u8 = 42;
+    // I2S Audio (ES8311 DAC + ES7210 ADC + NS4150B Amp, 1.75C BSP)
+    pub const I2S_MCLK: u8 = 16;
     pub const I2S_SCLK: u8 = 9;
     pub const I2S_LCLK: u8 = 45;
     pub const I2S_DOUT: u8 = 8;
     pub const I2S_DSIN: u8 = 10;
     pub const PA_EN: u8 = 46;
 
-    // UART0 & 8-pin Expansion Header
+    // UART0 & Expansion Header
     pub const UART0_TX: u8 = 43;
     pub const UART0_RX: u8 = 44;
-    pub const EXT_GPIO16: u8 = 16;
     pub const EXT_GPIO17: u8 = 17;
     pub const EXT_GPIO18: u8 = 18;
 }

@@ -97,7 +97,8 @@ impl Imu3dRig {
     }
 
     /// Feed a real physical 6-axis IMU sample (e.g. Android Accelerometer in `g` + Gyroscope in `deg/s`).
-    /// Also updates `pitch_deg`/`roll_deg` and gyro telemetry fields so HUDs stay in sync.
+    /// Updates display pitch/roll only when no synthetic animation (`wrist_raise` / `auto_spin`)
+    /// is overriding orientation, and never clobbers active shake gyro impulses.
     pub fn set_external_sample(&mut self, sample: ImuSample) {
         let clamped = ImuSample {
             ax: sample.ax.clamp(-16.0, 16.0),
@@ -108,12 +109,16 @@ impl Imu3dRig {
             gz: sample.gz.clamp(-2048.0, 2048.0),
             temp_c: sample.temp_c,
         };
-        self.pitch_deg = clamped.ay.atan2(clamped.az).to_degrees();
-        let yz = (clamped.ay * clamped.ay + clamped.az * clamped.az).sqrt();
-        self.roll_deg = (-clamped.ax).atan2(yz).to_degrees();
-        self.gx_dps = clamped.gx;
-        self.gy_dps = clamped.gy;
-        self.gz_dps = clamped.gz;
+        if !self.auto_spin && self.wrist_raise_timer <= 0.0 {
+            self.pitch_deg = clamped.ay.atan2(clamped.az).to_degrees();
+            let yz = (clamped.ay * clamped.ay + clamped.az * clamped.az).sqrt();
+            self.roll_deg = (-clamped.ax).atan2(yz).to_degrees();
+            if self.shake_timer <= 0.0 {
+                self.gx_dps = clamped.gx;
+                self.gy_dps = clamped.gy;
+                self.gz_dps = clamped.gz;
+            }
+        }
         self.temp_c = clamped.temp_c;
         self.external_sample = Some(clamped);
     }

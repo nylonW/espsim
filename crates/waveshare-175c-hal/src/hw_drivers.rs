@@ -122,8 +122,10 @@ impl<Q: QspiBus, I: I2cBus, C: PlatformClock> WaveshareHardwareBoard<Q, I, C> {
         self.clock.delay_us(120_000);
         self.qspi.write_cmd(co5300_cmd::DISPON, &[]);
 
-        // 3. Configure QMI8658 IMU (±4g @ 250 Hz, ±512 dps @ 250 Hz)
-        let _ = self.i2c.write(i2c_addr::QMI8658_IMU, &[0x02, 0x60]); // CTRL1: auto-inc
+        // 3. Configure QMI8658 IMU (±4g @ 250 Hz, ±512 dps @ 250 Hz, little-endian + auto-inc)
+        // CTRL1 bit 6 (ADDR_AI = 1) enables address auto-increment; bit 5 (BE = 0) keeps little-endian
+        // matching `decode_qmi8658_sample`'s `i16::from_le_bytes`.
+        let _ = self.i2c.write(i2c_addr::QMI8658_IMU, &[0x02, 0x40]); // CTRL1: auto-inc, LE
         let _ = self.i2c.write(i2c_addr::QMI8658_IMU, &[0x03, 0x15]); // CTRL2: Acc ±4g, 250 Hz
         let _ = self.i2c.write(i2c_addr::QMI8658_IMU, &[0x04, 0x55]); // CTRL3: Gyro ±512 dps, 250 Hz
         let _ = self.i2c.write(i2c_addr::QMI8658_IMU, &[0x08, 0x03]); // CTRL7: Enable Acc + Gyro

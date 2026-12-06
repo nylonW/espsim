@@ -33,6 +33,7 @@ pub struct OctalPsram {
     // Per-frame telemetry
     pub frame_hits: u64,
     pub frame_misses: u64,
+    pub frame_hit_cycles: u64,
     pub frame_stall_cycles: u64,
     pub frame_contention_misses: u64,
 }
@@ -47,6 +48,7 @@ impl OctalPsram {
             access_tick: 0,
             frame_hits: 0,
             frame_misses: 0,
+            frame_hit_cycles: 0,
             frame_stall_cycles: 0,
             frame_contention_misses: 0,
         }
@@ -55,6 +57,7 @@ impl OctalPsram {
     pub fn reset_frame_stats(&mut self) {
         self.frame_hits = 0;
         self.frame_misses = 0;
+        self.frame_hit_cycles = 0;
         self.frame_stall_cycles = 0;
         self.frame_contention_misses = 0;
     }
@@ -96,6 +99,7 @@ impl OctalPsram {
             if way.valid && way.tag == tag {
                 way.last_used = self.access_tick;
                 self.frame_hits += 1;
+                self.frame_hit_cycles += PSRAM_HIT_CYCLES;
                 return PSRAM_HIT_CYCLES;
             }
         }
@@ -132,41 +136,59 @@ impl OctalPsram {
 
     #[inline]
     pub fn read_u16(&mut self, addr: u32, dma_reading_psram: bool) -> (u16, u64) {
-        let cycles = self.touch_cache_line(addr, dma_reading_psram);
         let idx = addr as usize;
-        if idx + 1 < self.memory.len() {
-            let val = u16::from_be_bytes([self.memory[idx], self.memory[idx + 1]]);
-            (val, cycles)
-        } else {
-            (0, cycles)
+        let Some(end) = idx.checked_add(2) else {
+            return (0, 0);
+        };
+        if end > self.memory.len() {
+            return (0, 0);
         }
+        let mut cycles = self.touch_cache_line(addr, dma_reading_psram);
+        // Unaligned u16 crossing a 32-byte cache line touches the next line too
+        if (addr & 31) == 31 {
+            cycles += self.touch_cache_line(addr + 1, dma_reading_psram);
+        }
+        let val = u16::from_be_bytes([self.memory[idx], self.memory[idx + 1]]);
+        (val, cycles)
     }
 
     #[inline]
     pub fn write_u16(&mut self, addr: u32, val: u16, dma_reading_psram: bool) -> u64 {
-        let cycles = self.touch_cache_line(addr, dma_reading_psram);
         let idx = addr as usize;
-        if idx + 1 < self.memory.len() {
-            let bytes = val.to_be_bytes();
-            self.memory[idx] = bytes[0];
-            self.memory[idx + 1] = bytes[1];
+        let Some(end) = idx.checked_add(2) else {
+            return 0;
+        };
+        if end > self.memory.len() {
+            return 0;
         }
+        let mut cycles = self.touch_cache_line(addr, dma_reading_psram);
+        if (addr & 31) == 31 {
+            cycles += self.touch_cache_line(addr + 1, dma_reading_psram);
+        }
+        let bytes = val.to_be_bytes();
+        self.memory[idx] = bytes[0];
+        self.memory[idx + 1] = bytes[1];
         cycles
     }
 
     pub fn read_slice(&mut self, addr: u32, dst: &mut [u8], dma_reading_psram: bool) -> u64 {
         let start = addr as usize;
         let len = dst.len();
-        if start + len <= self.memory.len() {
-            dst.copy_from_slice(&self.memory[start..start + len]);
+        let Some(end_idx) = start.checked_add(len) else {
+            return 0;
+        };
+        if len == 0 || end_idx > self.memory.len() {
+            return 0;
         }
+        dst.copy_from_slice(&self.memory[start..end_idx]);
         let mut cycles = 0u64;
         let mut cur = addr & !31;
-        let end = addr.saturating_add(len as u32);
+        let end = end_idx as u32;
         while cur < end {
             cycles += self.touch_cache_line(cur, dma_reading_psram);
-            // Burst copy overhead ~0.5 cyc/byte -> ~16 cycles per 32-byte line
+            // Burst copy overhead ~0.5 cyc/byte -> ~8 ALU cycles per 32-byte line
             cycles += 8;
+            self.frame_hit_cycles += 8;
             cur = cur.saturating_add(32);
         }
         cycles
@@ -175,15 +197,20 @@ impl OctalPsram {
     pub fn write_slice(&mut self, addr: u32, src: &[u8], dma_reading_psram: bool) -> u64 {
         let start = addr as usize;
         let len = src.len();
-        if start + len <= self.memory.len() {
-            self.memory[start..start + len].copy_from_slice(src);
+        let Some(end_idx) = start.checked_add(len) else {
+            return 0;
+        };
+        if len == 0 || end_idx > self.memory.len() {
+            return 0;
         }
+        self.memory[start..end_idx].copy_from_slice(src);
         let mut cycles = 0u64;
         let mut cur = addr & !31;
-        let end = addr.saturating_add(len as u32);
+        let end = end_idx as u32;
         while cur < end {
             cycles += self.touch_cache_line(cur, dma_reading_psram);
             cycles += 8;
+            self.frame_hit_cycles += 8;
             cur = cur.saturating_add(32);
         }
         cycles

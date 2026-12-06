@@ -198,6 +198,7 @@ fn main() {
                 dual_core_enabled: dual_core,
                 wifi_enabled_default: wifi,
                 ble_enabled_default: ble,
+                deterministic_rtc: true,
                 ..Default::default()
             };
             resolve_runner(wasm, native, cfg).and_then(|mut runner| {
